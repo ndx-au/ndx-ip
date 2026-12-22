@@ -1,0 +1,24 @@
+# Binaries and build outputs
+/bin/
+/dist/
+/ndx-ipd
+/ndx-relay
+/ndx-netd
+/ndxctl
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local editor and OS files
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local test artifacts and keys (never commit)
+*.key
+*.pem
+*.db
+.tmp/
