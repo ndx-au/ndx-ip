@@ -31,16 +31,24 @@ type evidence struct {
 }
 
 func readEvidence(raws [][]byte, pin Pin, now uint64) (*evidence, error) {
+	return readMode(raws, pin, now, 0)
+}
+func readMode(raws [][]byte, pin Pin, now uint64, mode w.Mode) (*evidence, error) {
 	if len(raws) > 4096 {
 		return nil, w.Fail(w.LIMIT, "object count")
 	}
 	e := &evidence{records: map[w.ID]w.Record{}, byKind: map[w.Kind][]w.ID{}, routes: map[w.ID]w.Routes{}, visible: map[w.ID]w.IDs{}}
+	size := 0
 	for _, raw := range raws {
+		size += len(raw) + 4
+		if size > MaxBundle {
+			return nil, w.Fail(w.LIMIT, "evidence")
+		}
 		r, err := w.Parse(raw)
 		if err != nil {
 			return nil, err
 		}
-		if err = r.Body.ValidAt(now); err != nil {
+		if err = r.Body.ValidAt(now); err != nil && !(mode != 0 && (r.Body.Kind == 10 || r.Body.Kind == 11) && now >= r.Body.End) {
 			return nil, err
 		}
 		id := r.Body.ID()
@@ -63,7 +71,7 @@ func readEvidence(raws [][]byte, pin Pin, now uint64) (*evidence, error) {
 		return nil, err
 	}
 	m := r.Body.Fields.(w.NetworkManifest)
-	if m.Mode != 0 || m.Profile != 1 || m.Zone != pin.Authority.Zone || m.Network != pin.Network || m.Prefix != pin.Prefix || m.Prefix[0] != 0xfd || w.Digest("KEYS", m.Directory) != pin.Directory || r.Body.Sequence < pin.Manifest || len(m.Relays) != 0 {
+	if m.Mode != mode || m.Profile != 1 || m.Zone != pin.Authority.Zone || m.Network != pin.Network || m.Prefix != pin.Prefix || m.Prefix[0] != 0xfd || w.Digest("KEYS", m.Directory) != pin.Directory || r.Body.Sequence < pin.Manifest || mode == 0 && len(m.Relays) != 0 {
 		return nil, invalid
 	}
 	if r.Body.Sequence == pin.Manifest && pin.ManifestID != (w.ID{}) && r.Body.ID() != pin.ManifestID {
@@ -123,8 +131,9 @@ func (e *evidence) verifyObjects(now uint64) error {
 	bindings := map[w.ID]w.ID{}
 	seen := map[w.Address]bool{}
 	wg := map[w.ID]bool{}
+	tlsPins := map[w.ID]bool{}
 	names := map[w.Token]bool{}
-	if len(e.byKind[33]) == 0 {
+	if len(e.byKind[33]) == 0 && m.Mode == 0 {
 		return invalid
 	}
 	probe, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -180,6 +189,10 @@ func (e *evidence) verifyObjects(now uint64) error {
 		if binary.BigEndian.Uint64(n.Address[8:]) == 0 {
 			return invalid
 		}
+		if m.Mode != 0 && (tlsPins[n.TLS] || n.TLS == (w.ID{})) {
+			return invalid
+		}
+		tlsPins[n.TLS] = true
 		if names[n.Label] || seen[n.Address] || wg[b.WG] || keys[n.Device] != nil {
 			return w.Fail(w.COLLISION, "binding")
 		}
@@ -219,6 +232,26 @@ func (e *evidence) verifyObjects(now uint64) error {
 		services[n.Device] = append(services[n.Device], id)
 		used[id] = true
 	}
+	if m.Mode != 0 {
+		for _, id := range e.byKind[38] {
+			r := rec[id]
+			h := r.Body.Fields.(w.EndpointHint)
+			b, ok := rec[h.Binding].Body.Fields.(w.TransportKeyBinding)
+			if !ok || bindings[b.Device] != h.Binding || r.Body.End-r.Body.Start > 60 || crypto.Verify(r, keys[b.Device]) != nil {
+				return invalid
+			}
+			used[id] = true
+			e.visible[b.Device] = append(e.visible[b.Device], id)
+		}
+		if len(e.byKind[9]) != 0 {
+			return invalid
+		}
+		for dev := range e.visible {
+			for _, ids := range siteIDs {
+				e.visible[dev] = append(e.visible[dev], ids...)
+			}
+		}
+	}
 	for _, id := range e.byKind[9] {
 		r := rec[id]
 		c := r.Body.Fields.(w.Capability)
@@ -238,7 +271,7 @@ func (e *evidence) verifyObjects(now uint64) error {
 		}
 	}
 	for _, id := range e.byKind[10] {
-		if err := e.root.Verify(rec[id], now); err != nil {
+		if err := e.root.Verify(rec[id], min(now, rec[id].Body.End-1)); err != nil {
 			return err
 		}
 		used[id] = true
@@ -249,7 +282,7 @@ func (e *evidence) verifyObjects(now uint64) error {
 	base := map[w.ID]w.IDs{}
 	for dev, ids := range e.visible {
 		base[dev] = slices.Clone(ids)
-		if service, ok := services[dev]; ok {
+		if service, ok := services[dev]; ok && m.Mode == 0 {
 			base[dev] = append(base[dev], service...)
 		}
 		e.visible[dev] = slices.Clone(base[dev])
@@ -283,6 +316,9 @@ func (e *evidence) verifyObjects(now uint64) error {
 		grant := rec[c.Grant]
 		chain := []w.Record{r}
 		extra := w.IDs{id, c.Grant, g.Lease, p.Lease.Cert}
+		if m.Mode != 0 {
+			extra = append(extra, g.Service)
+		}
 		for parent := w.ID(c.Base.Parent); parent != (w.ID{}); {
 			ancestor, ok := rec[parent].Body.Fields.(w.IPCapability)
 			if !ok || len(chain) >= 9 {
@@ -326,6 +362,10 @@ func (e *evidence) verifyObjects(now uint64) error {
 		if !used[id] {
 			switch r.Body.Kind {
 			case 11, 40, 42, 43:
+			case 41:
+				if m.Mode == 0 {
+					return invalid
+				}
 			default:
 				return invalid
 			}
@@ -516,9 +556,12 @@ func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
 	for _, f := range pin.Floors {
 		state.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
 	}
+	if e.manifest.Mode != 0 && cp.Body.Sequence > 1 && pin.Checkpoint == (w.ID{}) {
+		state.Checkpoint = revocation.Position{Sequence: cp.Body.Sequence - 1, ID: w.ID(cp.Body.Fields.(w.AuthorityCheckpoint).Previous)}
+	}
 	if pin.Checkpoint != (w.ID{}) {
 		seq := pin.Generation
-		if pin.Last == (w.ID{}) {
+		if pin.Last == (w.ID{}) && e.manifest.Mode == 0 {
 			seq--
 		}
 		state.ValidUntil = cp.Body.End
@@ -527,7 +570,7 @@ func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
 	tombs := e.byKind[10]
 	slices.SortFunc(tombs, func(a, b w.ID) int { return cmp.Compare(e.records[a].Body.Sequence, e.records[b].Body.Sequence) })
 	for _, id := range tombs {
-		if err := state.Apply(e.root, e.records[id], now); err != nil {
+		if err := state.Apply(e.root, e.records[id], min(now, e.records[id].Body.End-1)); err != nil {
 			return err
 		}
 	}
@@ -535,6 +578,9 @@ func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
 		return err
 	}
 	for id, r := range e.records {
+		if r.Body.Kind == 10 && e.manifest.Mode != 0 {
+			continue
+		}
 		subject := r.Body.Issuer
 		switch x := r.Body.Fields.(type) {
 		case w.GenesisIdentityDoc:
@@ -549,7 +595,7 @@ func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
 			subject = x.Operator
 		case w.AuthorityLease:
 			subject = x.Cert
-		case w.NetworkManifest, w.ZoneCheckpoint, w.StaticBundle:
+		case w.NetworkManifest, w.ZoneCheckpoint, w.ZoneDelta, w.StaticBundle:
 			subject = pin.Network
 		case w.PeerView:
 			subject = w.Digest("OBJECT", []any{pin.Network, x.Viewer})

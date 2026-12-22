@@ -66,6 +66,18 @@ func Open(c Config, bundle []byte) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openTable(c, t)
+}
+
+func OpenView(c Config, raw [][]byte) (*Engine, error) {
+	t, err := admission.CompileView(&c.Pin, raw, c.Device, now())
+	if err != nil {
+		return nil, err
+	}
+	return openTable(c, t)
+}
+
+func openTable(c Config, t *admission.Table) (*Engine, error) {
 	local := t.Local()
 	key, err := ecdh.X25519().NewPrivateKey(c.WG)
 	if err != nil || w.ID(key.PublicKey().Bytes()) != local.Key {
@@ -148,6 +160,14 @@ func (e *Engine) activate(t *admission.Table) error {
 	}
 	e.table = t
 	e.gate.reset(t)
+	e.expire(t)
+	return nil
+}
+
+func (e *Engine) expire(t *admission.Table) {
+	if e.timer != nil {
+		e.timer.Stop()
+	}
 	e.timer = time.AfterFunc(time.Until(time.Unix(int64(t.Expires()), 0)), func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -156,7 +176,6 @@ func (e *Engine) activate(t *admission.Table) error {
 			e.table = t
 		} // retain only for stale discovery
 	})
-	return nil
 }
 
 // ApplyBundle invalidates every old-generation stream before activating
@@ -335,4 +354,43 @@ func (l *listener) AcceptVerified() (net.Conn, service.VerifiedService, error) {
 		}
 		raw.Close()
 	}
+}
+
+// ApplyView replaces routes and closes old sessions under the admission lock.
+func (e *Engine) ApplyView(raw [][]byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return net.ErrClosed
+	}
+	pin := e.pin
+	t, err := admission.CompileView(&pin, raw, e.local.Device, now())
+	if err != nil {
+		return err
+	}
+	if pin.Last == e.pin.Last && e.table != nil {
+		return nil
+	}
+	// Same-generation renewals have identical signed object sets and
+	// freshly checked routes. Preserve established flows only in this case.
+	renew := e.table != nil && e.table.Current(now()) == nil && e.pin.Generation == pin.Generation
+	if !renew {
+		e.block()
+	}
+	e.pin = pin
+	if e.persist != nil {
+		if err = e.persist(pin); err != nil {
+			e.block()
+			return err
+		}
+	}
+	if renew {
+		e.table = t
+		e.gate.mu.Lock()
+		e.gate.table = t
+		e.gate.mu.Unlock()
+		e.expire(t)
+		return nil
+	}
+	return e.activate(t)
 }

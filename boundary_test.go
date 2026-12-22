@@ -54,6 +54,10 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 		}
 		for _, target := range imports {
 			if !within(target, modulePath) {
+				if (within(source, modulePath+"/directory") || source == modulePath+"/cmd/ndx-ipd") &&
+					(within(target, "go.etcd.io/raft/v3") || target == "go.etcd.io/bbolt" || target == "github.com/miekg/dns" || target == "google.golang.org/protobuf/proto") {
+					continue
+				}
 				if (within(source, modulePath+"/relay") || within(source, modulePath+"/cmd/ndx-relay")) && (target == "github.com/coder/websocket" || target == "golang.zx2c4.com/wireguard/conn") {
 					continue
 				}
@@ -231,6 +235,13 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 			}
 		}
 	})
+	for _, dep := range []string{"go.etcd.io/raft/v3/raftpb", "go.etcd.io/bbolt", "github.com/miekg/dns", "google.golang.org/protobuf/proto"} {
+		for _, src := range []string{"overlay", "core", "relay", "directoryextra", "cmd/ndx-ipdextra", "cmd/ndxctl"} {
+			if len(validateBoundaries(importGraph{modulePath + "/" + src: {dep}}, nil)) != 1 {
+				t.Fatal(src, dep)
+			}
+		}
+	}
 	t.Run("local-replacement", func(t *testing.T) {
 		var module moduleEdit
 		if err := json.Unmarshal([]byte(`{"Replace":[{"New":{"Path":"../outside"}}]}`), &module); err != nil {

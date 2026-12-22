@@ -17,6 +17,7 @@ import (
 	"github.com/ndx-au/ndx-ip/core/capability"
 	"github.com/ndx-au/ndx-ip/core/crypto"
 	"github.com/ndx-au/ndx-ip/core/identity"
+	"github.com/ndx-au/ndx-ip/core/revocation"
 	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/overlay/address"
 )
@@ -24,6 +25,10 @@ import (
 // Pin is public trust state, provisioned independently of the transport.
 // Preserve it across restarts, including quarantined incarnation evidence.
 type Pin struct {
+	Positions                  map[string]revocation.Position
+	OnlineMode                 w.Mode
+	ViewSequence               uint64
+	Visible, Tombstones        w.IDs
 	Quarantined                bool
 	Incarnations               map[string][]byte
 	Conflicts                  map[string][]byte

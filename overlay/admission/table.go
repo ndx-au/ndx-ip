@@ -28,11 +28,13 @@ type rule struct {
 
 // Table is immutable. Only the local viewer and its authorized peers are indexed.
 type Table struct {
+	handles                w.Handles
 	local, network         w.ID
 	generation, start, end uint64
 	peers                  map[w.ID]Peer
 	byIP                   map[netip.Addr]w.ID
 	rules                  map[rule]service.VerifiedService
+	ids                    map[serviceKey]w.ID
 	records                map[w.ID][]w.ServiceRecord
 	denied                 w.IDs
 }
@@ -50,8 +52,29 @@ func Compile(pin *enrollment.Pin, raw []byte, local w.ID, now uint64) (*Table, e
 		}
 		return nil, err
 	}
+	return compile(pin, records, local, now)
+}
+
+// CompileView accepts only a verified online transfer for this viewer.
+func CompileView(pin *enrollment.Pin, raw [][]byte, local w.ID, now uint64) (*Table, error) {
+	next := *pin
+	records, err := enrollment.VerifyView(&next, raw, local, now)
+	if err != nil {
+		return nil, err
+	}
+	t, err := compile(&next, records, local, now)
+	if err == nil {
+		*pin = next
+	}
+	return t, err
+}
+
+func (t *Table) Generation() uint64 { return t.generation }
+func (t *Table) Network() w.ID      { return t.network }
+
+func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uint64) (*Table, error) {
 	t := &Table{
-		local: local, network: pin.Network, generation: pin.Generation,
+		ids: map[serviceKey]w.ID{}, local: local, network: pin.Network, generation: pin.Generation,
 		start: now, end: ^uint64(0), denied: slices.Clone(pin.Denied),
 		peers: map[w.ID]Peer{}, byIP: map[netip.Addr]w.ID{},
 		rules: map[rule]service.VerifiedService{}, records: map[w.ID][]w.ServiceRecord{},
@@ -67,7 +90,11 @@ func Compile(pin *enrollment.Pin, raw []byte, local w.ID, now uint64) (*Table, e
 	nodes := map[w.ID]Peer{}
 	pins := map[w.ID]bool{}
 	for _, r := range records {
-		t.end = min(t.end, r.Body.End)
+		// An archived tombstone is permanent evidence of withdrawal.
+		// The current checkpoint bounds online authorization.
+		if pin.OnlineMode == 0 || r.Body.Kind != w.KindRevocationTombstone {
+			t.end = min(t.end, r.Body.End)
+		}
 		switch x := r.Body.Fields.(type) {
 		case w.PeerView:
 			if x.Viewer == local {
@@ -87,6 +114,7 @@ func Compile(pin *enrollment.Pin, raw []byte, local w.ID, now uint64) (*Table, e
 	if view.Viewer != local || !nodes[local].Address.IsValid() {
 		return nil, denied
 	}
+	t.handles = slices.Clone(view.Handles)
 	t.peers[local] = nodes[local]
 	t.byIP[nodes[local].Address] = local
 	visible := map[w.ID]bool{}
@@ -112,6 +140,7 @@ func Compile(pin *enrollment.Pin, raw []byte, local w.ID, now uint64) (*Table, e
 		if !visible[g.Service] {
 			t.records[dst] = append(t.records[dst], s)
 			visible[g.Service] = true
+			t.ids[serviceKey{s.Node, s.Name}] = g.Service
 		}
 	}
 	return t, nil
@@ -174,4 +203,18 @@ func (t *Table) AllowsTCP(src, dst netip.Addr, port uint16, now uint64) bool {
 		}
 	}
 	return false
+}
+
+type serviceKey struct {
+	node w.ID
+	name w.Token
+}
+
+func (t *Table) ServiceID(s w.ServiceRecord) w.ID { return t.ids[serviceKey{s.Node, s.Name}] }
+
+func (t *Table) Handles(now uint64) w.Handles {
+	if t.Current(now) != nil {
+		return nil
+	}
+	return slices.Clone(t.handles)
 }

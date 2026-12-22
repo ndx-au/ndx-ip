@@ -1,19 +1,253 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Command ndx-ipd is the ndx-ipd entry point.
+// Command ndx-ipd serves one network and one local DNS viewer.
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
 
+	d "github.com/miekg/dns"
+	"github.com/ndx-au/ndx-ip/core/crypto"
+	"github.com/ndx-au/ndx-ip/core/identity"
+	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/directory/consensus"
+	"github.com/ndx-au/ndx-ip/directory/dns"
+	"github.com/ndx-au/ndx-ip/directory/snapshot"
+	"github.com/ndx-au/ndx-ip/directory/state"
+	"github.com/ndx-au/ndx-ip/enrollment"
 	"github.com/ndx-au/ndx-ip/internal/version"
 )
 
-func main() {
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
-	if *showVersion {
+type bootstrap struct {
+	Mappings          []enrollment.Mapping
+	Pin               enrollment.Pin
+	DirectorySeed     []byte
+	CA                string
+	Admins            []string
+	Viewers           map[string]string
+	Voters            map[uint64]string
+	DNSViewer, Suffix string
+	DNSStaleGrace     uint32
+	Records           [][]byte
+}
+
+var invalid = errors.New("invalid directory configuration")
+
+func digest(s string) ([32]byte, error) {
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, invalid
+	}
+	return [32]byte(raw), nil
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 1 && args[0] == "--version" {
 		fmt.Println("ndx-ipd", version.Version)
+		return nil
+	}
+	if len(args) == 0 || args[0] != "serve" {
+		return errors.New("usage: ndx-ipd serve --help | --version")
+	}
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	mode := fs.Int("mode", 1, "1 for single writer, 2 for Raft")
+	dir := fs.String("data-dir", "", "durable directory")
+	listen := fs.String("listen", "[::1]:9443", "HTTPS address")
+	local := fs.String("dns-listen", "", "IPv6 loopback DNS address (empty disables)")
+	crt := fs.String("tls-cert", "", "certificate chain PEM")
+	key := fs.String("tls-key", "", "private key PEM")
+	var config string
+	fs.StringVar(&config, "bootstrap", "", "private bootstrap JSON")
+	fs.StringVar(&config, "bundle", "", "alias for --bootstrap")
+	id := fs.Uint64("raft-id", 0, "local voter ID")
+	peers := fs.String("raft-peers", "", "comma-separated id=host:port entries")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "") {
+		return invalid
+	}
+	data, err := os.ReadFile(config)
+	if err != nil {
+		return err
+	}
+	var b bootstrap
+	if json.Unmarshal(data, &b) != nil || b.Pin.OnlineMode != w.Mode(*mode) {
+		return invalid
+	}
+	ca := x509.NewCertPool()
+	if !ca.AppendCertsFromPEM([]byte(b.CA)) {
+		return invalid
+	}
+	cert, err := tls.LoadX509KeyPair(*crt, *key)
+	if err != nil {
+		return err
+	}
+	cfg := consensus.TLS(cert, ca)
+	signer, err := crypto.NewEd25519FromSeed(b.DirectorySeed)
+	if err != nil {
+		return err
+	}
+	api := &snapshot.API{Admins: map[[32]byte]bool{}, Viewers: map[[32]byte]w.ID{}}
+	for _, s := range b.Admins {
+		h, err := digest(s)
+		if err != nil {
+			return err
+		}
+		api.Admins[h] = true
+	}
+	for s, dev := range b.Viewers {
+		h, err := digest(s)
+		if err != nil {
+			return err
+		}
+		v, err := identity.ParseDeviceID(dev)
+		if err != nil {
+			return err
+		}
+		api.Viewers[h] = w.ID(v)
+	}
+	if err = os.MkdirAll(*dir, 0700); err != nil {
+		return err
+	}
+	store, err := state.Open(filepath.Join(*dir, "directory.db"), b.Pin, signer, b.Mappings...)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	api.Store = store
+	api.Writer = consensus.Single{Store: store}
+	mux := http.NewServeMux()
+	mux.Handle("/v3/", api)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var voter *consensus.Node
+	if *mode == 2 {
+		link := &consensus.HTTPS{ID: *id, Config: cfg, Hosts: map[uint64]string{}, Pins: map[uint64][32]byte{}}
+		var ids []uint64
+		used := map[[32]byte]bool{}
+		for _, part := range strings.Split(*peers, ",") {
+			num, host, _ := strings.Cut(part, "=")
+			n, err := strconv.ParseUint(num, 10, 64)
+			if err != nil {
+				return invalid
+			}
+			if _, _, err = net.SplitHostPort(host); err != nil || strings.ContainsAny(host, "/@?#") {
+				return invalid
+			}
+			h, err := digest(b.Voters[n])
+			if err != nil || used[h] {
+				return invalid
+			}
+			used[h] = true
+			link.Hosts[n] = host
+			link.Pins[n] = h
+			ids = append(ids, n)
+		}
+		if cert.Leaf == nil || sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo) != link.Pins[*id] {
+			return invalid
+		}
+		voter, err = consensus.Start(filepath.Join(*dir, "raft.db"), *id, ids, store, link)
+		if err != nil {
+			return err
+		}
+		defer voter.Close()
+		link.Node = voter
+		api.Writer = voter
+		mux.Handle("/raft", link)
+	}
+	failures := make(chan error, 4)
+	if len(b.Records) > 0 && store.Generation() == 0 {
+		initialize := func() error {
+			return api.Writer.Submit(ctx, state.Mutation{At: uint64(time.Now().Unix()), Records: b.Records})
+		}
+		if voter == nil {
+			if err = initialize(); err != nil {
+				return err
+			}
+		} else {
+			go func() {
+				for store.Generation() == 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(100 * time.Millisecond):
+					}
+					if voter.Leader() == *id {
+						if err := initialize(); err != nil && store.Generation() == 0 {
+							failures <- err
+						}
+						return
+					}
+				}
+			}()
+		}
+	}
+	if *local != "" {
+		host, _, err := net.SplitHostPort(*local)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			return invalid
+		}
+		viewer, err := identity.ParseDeviceID(b.DNSViewer)
+		if err != nil {
+			return err
+		}
+		resolver, err := dns.New(b.Pin, w.ID(viewer), b.Suffix, net.ParseIP(host), time.Duration(b.DNSStaleGrace)*time.Second)
+		if err != nil {
+			return err
+		}
+		go func() {
+			for ctx.Err() == nil {
+				err := api.Subscribe(ctx, w.ID(viewer), b.Pin.Generation, func(raw [][]byte) error { return resolver.Install(raw, uint64(time.Now().Unix())) })
+				var cause *w.Error
+				if errors.As(err, &cause) && (cause.Code == w.REVOKED || cause.Code == w.DENIED || cause.Code == w.EQUIVOCATION) {
+					resolver.Invalidate()
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+		}()
+		for _, network := range []string{"tcp6", "udp6"} {
+			server := &d.Server{Addr: *local, Net: network, Handler: resolver}
+			defer server.Shutdown()
+			go func() { failures <- server.ListenAndServe() }()
+		}
+	}
+	srv := &http.Server{Addr: *listen, Handler: mux, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute}
+	defer srv.Close()
+	go func() { failures <- srv.ListenAndServeTLS("", "") }()
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-failures:
+		return err
+	}
+}
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
