@@ -6,7 +6,7 @@ tags: [ndx-ip, documentation, notebooklm, post-quantum, wireguard]
 status: stable
 generated:
   by: "process:bundle_docs"
-  at: "2026-12-22T22:35:27Z"
+  at: "2026-12-22T23:05:25Z"
 sources:
   - id: index
     resource: ../docs/index.md
@@ -140,7 +140,7 @@ You build static pure-Go binaries, generate a dual-signed customer root with 2-o
 
 Prepare your workstation before you run the commands:
 
-- Go `1.27.5` or newer on Linux (`amd64` or `arm64`) or macOS (`arm64`).
+- Go `1.27.1` or newer on Linux (`amd64` or `arm64`), OpenBSD (`amd64` or `arm64`), FreeBSD (`amd64` or `arm64`), or macOS (`arm64`).
 - Accurate system clock synchronized via NTP.
 - A private working directory outside any Git repository for provisioning keys.
 
@@ -850,7 +850,7 @@ This tutorial shows how to run `ndx-netd` as an out-of-process identity and tran
 
 Broker isolation fits three high-assurance scenarios:
 
-- Privilege-separated containers or Linux users: the application runs as UID `1001` while `ndx-netd` runs under a separate daemon UID that owns the private key file.
+- Privilege-separated containers or host users: the application runs as UID `1001` while `ndx-netd` runs under a separate daemon UID on Linux, OpenBSD, or FreeBSD.
 - Non-Go runtimes (Python, Node.js, Rust, shell): applications make bounded service calls over HTTP on a local `AF_UNIX` socket without linking Go libraries.
 - AI agent harnesses (such as Hermes Agent calling **NDX Sentinel**): the agent calls approved read or C2 write services without gaining a generic signing oracle or raw TCP dialer.
 
@@ -860,7 +860,7 @@ Broker isolation fits three high-assurance scenarios:
 
 - The broker keeps `WG` and `TLS` private keys in a `0600` state file inside a `0700` daemon-owned directory.
 - The Unix domain socket uses mode `0600` owned by the client UID.
-- On Linux, every connection undergoes `SO_PEERCRED` verification against the configured `--uid`.
+- On Linux and OpenBSD, every connection undergoes `SO_PEERCRED` verification against `--uid`; FreeBSD enforces `LOCAL_PEERCRED`.
 - Every `POST` request requires a single-use `Ndx-Request-Id` nonce fetched from `GET /broker/v1/identity` within 30 seconds.
 - `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, caps C2 JSON request bodies at 256 KiB, and caps call duration at 30 seconds.
 - C1 reads allow `GET` with empty bodies only; C2 writes require `POST`, a non-read action token, a valid `OperationID` (`X-Ndx-Operation-Id`), and signed C2 capability and grant authorization.
@@ -1150,7 +1150,7 @@ This reference documents the public Go packages, CBOR wire record kinds, determi
 | `overlay/transport` | Pure-Go `Engine`, packet filter, mandatory hybrid PQ TLS 1.3 | `golang.zx2c4.com/wireguard` (`gvisor/netstack`) |
 | `relay` | Encrypted WSS `Server`, `Client`, and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
 | `directory/*` | `bbolt` archive, `etcd/raft` Mode 2 consensus, `/v3/*` HTTP/2, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
-| `broker` | `AF_UNIX` `0600` + `SO_PEERCRED` server and `Client` | Standard library only |
+| `broker` | `AF_UNIX` `0600` with `SO_PEERCRED` (Linux/OpenBSD) and `LOCAL_PEERCRED` (FreeBSD) | Standard library only |
 
 `core/*` packages never import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
 `overlay/*` packages never import `relay`, `directory/*`, or `cmd/*`.

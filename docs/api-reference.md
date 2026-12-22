@@ -32,7 +32,7 @@ This reference documents the public Go packages, CBOR wire record kinds, determi
 | `overlay/transport` | Pure-Go `Engine`, packet filter, mandatory hybrid PQ TLS 1.3 | `golang.zx2c4.com/wireguard` (`gvisor/netstack`) |
 | `relay` | Encrypted WSS `Server`, `Client`, and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
 | `directory/*` | `bbolt` archive, `etcd/raft` Mode 2 consensus, `/v3/*` HTTP/2, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
-| `broker` | `AF_UNIX` `0600` + `SO_PEERCRED` server and `Client` | Standard library only |
+| `broker` | `AF_UNIX` `0600` with `SO_PEERCRED` (Linux/OpenBSD) and `LOCAL_PEERCRED` (FreeBSD) | Standard library only |
 
 `core/*` packages never import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
 `overlay/*` packages never import `relay`, `directory/*`, or `cmd/*`.

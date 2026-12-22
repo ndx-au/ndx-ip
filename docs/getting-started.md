@@ -17,7 +17,7 @@ You build static pure-Go binaries, generate a dual-signed customer root with 2-o
 
 Prepare your workstation before you run the commands:
 
-- Go `1.27.5` or newer on Linux (`amd64` or `arm64`) or macOS (`arm64`).
+- Go `1.27.1` or newer on Linux (`amd64` or `arm64`), OpenBSD (`amd64` or `arm64`), FreeBSD (`amd64` or `arm64`), or macOS (`arm64`).
 - Accurate system clock synchronized via NTP.
 - A private working directory outside any Git repository for provisioning keys.
 

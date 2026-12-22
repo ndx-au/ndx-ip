@@ -12,10 +12,12 @@ The broker does not need the device identity seed.
 3. Create a separate directory for the socket under a trusted path.
 4. Give the daemon ownership of both directories.
 5. Give the client search access to the socket directory only.
-6. On Linux, use a separate client UID for key isolation.
+6. On Linux, OpenBSD, or FreeBSD, use a separate client UID for key isolation.
 
 The daemon must have permission to assign the socket to the client UID.
-The socket mode is `0600`. Linux checks `SO_PEERCRED` on each connection.
+The socket mode is `0600`.
+Linux and OpenBSD verify `SO_PEERCRED` on each connection.
+FreeBSD verifies `LOCAL_PEERCRED` on each connection.
 Other systems support only the daemon UID and use file permissions.
 Processes with the same UID can read the same private files.
 

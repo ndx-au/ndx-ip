@@ -2,7 +2,7 @@
 
 # Offline provisioning with ndxctl
 
-Before you run `ndxctl`, install Go 1.27.5 or newer and create a private working directory. Make sure the host system clock is accurate before you issue or import records.
+Before you run `ndxctl`, install Go 1.27.1 or newer and create a private working directory. Make sure the host system clock is accurate before you issue or import records.
 
 Use `-dir PATH` before any subcommand to select a custom state directory. Without `-dir`, `ndxctl` uses `.ndx`.
 

@@ -7,8 +7,9 @@ This guide is written for AI coding agents integrating `github.com/ndx-au/ndx-ip
 ## 1. Quick Orientation & Hard Invariants
 
 - **Module:** `github.com/ndx-au/ndx-ip` (Apache-2.0, public repository — **never** commit internal hostnames, private lab wiring, or secrets).
-- **Toolchain:** Go `1.27.5+` (uses stdlib `crypto/mldsa`, `crypto/mlkem`, `crypto/ed25519`, and hybrid PQ TLS 1.3 `tls.X25519MLKEM768` / `tls.SecP384r1MLKEM1024`).
-- **Build constraint:** Everything in `core/`, `overlay/`, `enrollment/`, `relay/`, `directory/`, `broker/`, and `cmd/*` MUST compile cleanly with `CGO_ENABLED=0` across `linux/amd64`, `linux/arm64`, and `darwin/arm64`.
+- **Toolchain:** Go `1.27.1+` (uses stdlib `crypto/mldsa`, `crypto/mlkem`, `crypto/ed25519`, and hybrid PQ TLS 1.3 `tls.X25519MLKEM768` / `tls.SecP384r1MLKEM1024`).
+- **Build constraint:** Everything in `core/`, `overlay/`, `enrollment/`, `relay/`, `directory/`, `broker/`, and `cmd/*` MUST compile cleanly with `CGO_ENABLED=0` across `linux/{amd64,arm64}`, `openbsd/{amd64,arm64}`, `freebsd/{amd64,arm64}`, and `darwin/arm64`.
+- **Broker peer-UID isolation:** `broker/` uses pure-stdlib kernel peer-credential verification on Linux (`SO_PEERCRED`), OpenBSD (`SO_PEERCRED` via libc-safe `syscall.GetsockoptIPv6Mreq`), and FreeBSD (`LOCAL_PEERCRED` / `xucred`). Other platforms fall back to same-UID checks.
 - **Import boundaries (`boundary_test.go`):**
   - `core/*` MUST NOT import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
   - `overlay/*` MUST NOT import `relay`, `directory/*`, or `cmd/*`.

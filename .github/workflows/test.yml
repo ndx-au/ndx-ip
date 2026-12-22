@@ -34,3 +34,9 @@ jobs:
         run: go build ./...
       - name: Test
         run: go test -count=1 ./...
+      - name: Cross-build BSD and macOS
+        run: |
+          for target in openbsd/amd64 openbsd/arm64 freebsd/amd64 freebsd/arm64 darwin/arm64 linux/arm64; do
+            echo "Building $target"
+            GOOS=${target%/*} GOARCH=${target#*/} go build ./...
+          done

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -432,12 +433,28 @@ func TestSocket(t *testing.T) {
 	client, err := net.Dial("unix", path)
 	check(t, err)
 	defer client.Close()
+	// Bound Accept if credential verification rejects the local client.
+	check(t, l.(*socket).SetDeadline(time.Now().Add(5*time.Second)))
 	conn, err := l.Accept()
 	check(t, err)
 	defer conn.Close()
-	if !allowed(conn.(*net.UnixConn), os.Geteuid()) || allowed(conn.(*net.UnixConn), os.Geteuid()+1) {
-		t.Fatal("peer UID")
-	}
+	t.Run("peer-credentials", func(t *testing.T) {
+		peer := conn.(*net.UnixConn)
+		uid := os.Geteuid()
+		if !allowed(peer, uid) {
+			t.Fatal("rejected matching UID")
+		}
+		if allowed(peer, uid+1) {
+			t.Fatal("accepted mismatched UID")
+		}
+		switch runtime.GOOS {
+		case "linux", "openbsd", "freebsd":
+			check(t, peer.Close())
+			if allowed(peer, uid) {
+				t.Fatal("accepted closed socket without peer credentials")
+			}
+		}
+	})
 	if _, err = ListenUnix(path, os.Geteuid()); err == nil {
 		t.Fatal("replaced active socket")
 	}

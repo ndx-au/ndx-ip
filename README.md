@@ -29,7 +29,7 @@ The Go module splits embeddable client packages from server and host binaries:
 
 ## Build and test
 
-Install Go 1.27.5 or newer before you build.
+Install Go 1.27.1 or newer on Linux, OpenBSD, FreeBSD, or macOS before you build.
 
 1. Run formatting, static analysis, builds, and tests with CGO disabled:
 

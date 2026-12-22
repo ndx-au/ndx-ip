@@ -67,7 +67,7 @@ Default to ephemeral GitHub-hosted runners (`ubuntu-latest`) with least-privileg
 ## ndx-ip project standards
 
 - **Public Apache-2.0 repository:** Never commit secrets, private infrastructure hostnames, internal network topology, or proprietary product dependencies. `ndx-ip` must build, test, and run cleanly as standalone open-source infrastructure.
-- **Static pure-Go builds:** Keep `core/`, `overlay/`, and the embeddable client SDK strictly `CGO_ENABLED=0` compatible across `linux/amd64`, `linux/arm64`, and `darwin/arm64`.
+- **Static pure-Go builds:** Keep `core/`, `overlay/`, and the embeddable client SDK strictly `CGO_ENABLED=0` compatible across `linux/amd64`, `linux/arm64`, `openbsd/amd64`, `openbsd/arm64`, `freebsd/amd64`, `freebsd/arm64`, and `darwin/arm64`.
 - **Enforced dependency boundaries:** `core/` and `overlay/` must never import `directory/`, `relay/`, or host-TUN packages (`cmd/ndx-netd`). Verify import boundaries in CI.
 - **Cryptography hygiene:** Prefer Go standard-library cryptography (`crypto/ed25519`, `crypto/mlkem`, `crypto/tls` hybrid ML-KEM, `crypto/mldsa` once on Go 1.27+). Isolate any transitional ML-DSA adapter behind an internal interface. Never invent custom PQ key-exchange protocols.
 - **Conformance:** Consume pinned deterministic test vectors from the NDX Protocol `v3.0-draft` specification and keep positive and negative vector tests passing on every change.
