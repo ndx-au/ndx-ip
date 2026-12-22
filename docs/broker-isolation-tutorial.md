@@ -1,0 +1,164 @@
+---
+title: "Broker isolation tutorial"
+description: "Isolate WireGuard and TLS private keys in ndx-netd for privilege-separated Go services, containers, and non-Go runtimes."
+type: Guide
+tags: [ndx-ip, ndx-netd, broker, unix-socket, security, tutorial, hermes]
+status: stable
+---
+
+<!-- ndx-ste-mode: description -->
+
+# Broker isolation tutorial
+
+This tutorial shows how to run `ndx-netd` as an out-of-process identity and transport broker so application processes never hold WireGuard or TLS private keys in memory.
+
+## Use cases
+
+Broker isolation fits three high-assurance scenarios:
+
+- Privilege-separated containers or Linux users: the application runs as UID `1001` while `ndx-netd` runs under a separate daemon UID that owns the private key file.
+- Non-Go runtimes (Python, Node.js, Rust, shell): applications make bounded service calls over HTTP on a local `AF_UNIX` socket without linking Go libraries.
+- AI agent harnesses (such as Hermes Agent calling **NDX Sentinel**): the agent calls approved read services without gaining a generic signing oracle or raw TCP dialer.
+
+## Security boundary
+
+`ndx-netd` enforces strict non-oracle guarantees:
+
+- The broker keeps `WG` and `TLS` private keys in a `0600` state file inside a `0700` daemon-owned directory.
+- The Unix domain socket uses mode `0600` owned by the client UID.
+- On Linux, every connection undergoes `SO_PEERCRED` verification against the configured `--uid`.
+- Every `POST` request requires a single-use `Ndx-Request-Id` nonce fetched from `GET /broker/v1/identity` within 30 seconds.
+- `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, and caps call duration at 30 seconds.
+
+## Step 1: Prepare directories and state file
+
+<!-- ndx-ste-mode: procedure -->
+
+1. Create separate daemon and socket directories with strict permissions:
+
+```sh
+sudo install -d -m 0700 -o ndx-netd -g ndx-netd /var/lib/ndx-netd
+sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
+```
+
+2. Write the device state JSON to `/var/lib/ndx-netd/device.json` with mode `0600` owned by `ndx-netd`:
+
+```json
+{
+  "DeviceID": "ndi:0123456789abcdef...",
+  "WG": "<BASE64-32-BYTE-WG-PRIVATE-KEY>",
+  "TLS": "<BASE64-32-BYTE-ED25519-TLS-SEED>",
+  "Pin": {
+    "OnlineMode": 0,
+    "Generation": 1
+  },
+  "Endpoints": {
+    "ndi:fedcba9876543210...": "198.51.100.20:51820"
+  },
+  "Port": 51820
+}
+```
+
+3. Start `ndx-netd` for Mode 0 with a signed bundle:
+
+```sh
+./bin/ndx-netd serve \
+  --socket /run/ndx-netd/ip.sock \
+  --uid 1001 \
+  --state /var/lib/ndx-netd/device.json \
+  --bundle /var/lib/ndx-netd/bundle-1.ndx
+```
+
+4. For Mode 1 or Mode 2, add `Stream`, `CA`, `Cert`, and `Key` fields to `device.json` and omit `--bundle`:
+
+```sh
+./bin/ndx-netd serve \
+  --socket /run/ndx-netd/ip.sock \
+  --uid 1001 \
+  --state /var/lib/ndx-netd/device.json
+```
+
+<!-- ndx-ste-mode: description -->
+
+`ndx-netd` saves updated trust pins back into `device.json` atomically before activating a new view.
+If the Mode 1 or Mode 2 stream terminates, `ndx-netd` exits fail-closed so a process supervisor restarts it with a fresh view.
+
+## Step 2: Call services from Go with broker.Client
+
+The client process imports `github.com/ndx-au/ndx-ip/broker` and needs only the socket path.
+`broker.Client` handles `Ndx-Request-Id` nonce acquisition automatically.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ndx-au/ndx-ip/broker"
+)
+
+func main() {
+	client := broker.NewClient("/run/ndx-netd/ip.sock")
+	defer client.Close()
+
+	ctx := context.Background()
+	summary, err := client.Summary(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("identity=%s generation=%d peers=%d\n", summary.DeviceID, summary.Generation, summary.Peers)
+
+	res, err := client.Call(ctx, broker.Call{
+		Name:        "sensor.east.ndx.internal",
+		ServiceName: "inventory",
+		Action:      "read",
+		Consequence: 1,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("status=%d body=%s\n", res.Status, string(res.Body))
+}
+```
+
+Use `TargetDeviceID` instead of `Name` when you want to dial by canonical `ndi:` ID without DNS lookup.
+
+## Step 3: Call services from Python or shell over HTTP-on-Unix
+
+Non-Go runtimes talk directly to `/broker/v1/*` over the Unix socket.
+
+<!-- ndx-ste-mode: procedure -->
+
+1. Fetch the public identity summary and capture the `Ndx-Request-Id` header:
+
+```sh
+NONCE=$(curl -sS -D - --unix-socket /run/ndx-netd/ip.sock \
+  http://broker/broker/v1/identity -o /dev/null | \
+  awk -F': ' 'tolower($1)=="ndx-request-id"{gsub("\r",""); print $2}')
+```
+
+2. Send one bounded service read with that nonce within 30 seconds:
+
+```sh
+curl -sS --unix-socket /run/ndx-netd/ip.sock \
+  -H "Content-Type: application/json" \
+  -H "Ndx-Request-Id: $NONCE" \
+  -d '{"name":"sensor.east.ndx.internal","service_name":"inventory","action":"read","consequence":1}' \
+  http://broker/broker/v1/call
+```
+
+<!-- ndx-ste-mode: description -->
+
+The JSON response contains `status`, `headers`, and base64-encoded `body`.
+Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the protocol error code in the response body.
+
+## Broker endpoints summary
+
+| Method and path | Purpose |
+|---|---|
+| `GET /broker/v1/identity` | Returns public `ndi:` ID, incarnation, generation, peer count, and a fresh `Ndx-Request-Id` header |
+| `GET /broker/v1/resolve?name=<fqdn>` | Resolves a viewer-scoped name and returns services and stale status |
+| `POST /broker/v1/verify` | Tests a `service.ServiceRef` (and optional base64 signed evidence) against the live view |
+| `POST /broker/v1/call` | Executes one authorized service read over hybrid TLS 1.3 and WireGuard |
