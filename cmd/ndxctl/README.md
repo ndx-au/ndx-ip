@@ -1,6 +1,12 @@
+<!-- ndx-ste-mode: procedure -->
+
 # Offline provisioning with ndxctl
 
-Build with Go 1.27.5 and run from a private working directory. The default state directory is `.ndx`. Supply `-dir PATH` before the command to select another one. Initialization creates a new directory and refuses to overwrite an existing one.
+Before you run `ndxctl`, install Go 1.27.5 or newer and create a private working directory. Make sure the host system clock is accurate before you issue or import records.
+
+Use `-dir PATH` before any subcommand to select a custom state directory. Without `-dir`, `ndxctl` uses `.ndx`.
+
+1. Initialize the network, create a site, enroll two nodes, issue a grant, and build a Mode 0 bundle:
 
 ```sh
 ndxctl init --recovery
@@ -12,28 +18,108 @@ ndxctl bundle build
 ndxctl bundle verify .ndx/bundle-1.ndx
 ```
 
-Initialization creates a random network and prefix, a dual root, an offline directory key and site `default` on subnet 0. The manifest requires at least one site. Site labels and node names are lowercase tokens. Each node offers an inventory service on TCP 443. A grant permits the client to read from the named provider. The CLI uses a one-year authority interval, a 24-hour maximum bundle lifetime, and the local system clock. Ensure clock accuracy before issuing or importing records.
+<!-- ndx-ste-mode: description -->
 
-## Protect the issuer and recovery files
+## What initialization creates
 
-Use an isolated provisioning host and encrypted storage. The mode-0600 `state.json` holds **unencrypted private keys** for the issuer, sites and nodes. Never distribute this file. Keep private state and backup material outside source control. The CLI serializes writers with an exclusive directory lock.
+`ndxctl init` creates a new state directory and refuses to overwrite an existing directory. It creates a random network ID, an RFC 4193 IPv6 prefix, a dual Ed25519 and ML-DSA-87 root key, an offline directory key, and site `default` on subnet `0`.
 
-With `--recovery`, initialization encrypts the dual root seeds with a random AES-256-GCM key. Three Shamir shares of that key are each encrypted with independent custodian material. Immediately move the three `share-N.json.key` files to separate custodians and store each encrypted `share-N.json` apart from its key. The initial directory contains everything needed for recovery until you separate these files.
+Site labels and node names use lowercase ASCII tokens. Each enrolled node registers an inventory service on TCP port 443. A grant permits the named client to read from the named provider.
 
-Back up `recovery.json`, `root.ndx` and the authenticated `pin.json` independently. In an isolated recovery environment, temporarily place each released key alongside its corresponding share with the original suffix.
+The CLI uses a one-year authority window and a 24-hour maximum bundle lifetime.
+
+## Issuer state and recovery files
+
+The file `state.json` (mode `0600`) stores unencrypted private keys for the issuer, sites, and nodes. The CLI protects concurrent writers with an exclusive directory lock.
+
+With `--recovery`, `ndxctl init` encrypts the dual root seeds under a random AES-256-GCM key. It splits that key into three Shamir shares and encrypts each share with a separate custodian key file (`share-N.json.key`).
+
+<!-- ndx-ste-mode: procedure -->
+
+### Protect private state and recovery shares
+
+1. Run `ndxctl` on an isolated provisioning host with encrypted storage.
+2. Keep `state.json` and all recovery files outside source control.
+3. Never distribute `state.json`.
+4. Immediately move each `share-N.json.key` file to a different custodian.
+5. Store each `share-N.json` file separately from its matching key file.
+6. Back up `recovery.json`, `root.ndx`, and `pin.json` on independent media.
+
+### Recover the root key
+
+Before you recover the root key, copy the backup files into an isolated recovery host and place two released `share-N.json.key` files beside their matching `share-N.json` files.
+
+1. Reconstruct the root seeds from any two shares:
 
 ```sh
 ndxctl recover .ndx/share-1.json .ndx/share-3.json
 ```
 
-Recovery checks the pinned root and restores the root seeds in the existing state. With only the backup files and two share pairs, it writes a private `restored.key` containing both seeds. This recovers the root only. It cannot reconstruct lost operational state or establish freshness. Preserve the latest floors separately. Arrange independent review, successor authorization and replacement backups before returning a restored authority to service.
+<!-- ndx-ste-mode: description -->
 
-## Verify without private state
+Recovery compares the reconstructed root against the pinned root. When the existing state directory is present, recovery restores the root seeds there. With only the backup files and two share pairs, recovery writes both seeds to `restored.key`.
 
-Provision the initial `pin.json` through an authenticated channel into a private directory on the verifier. Import generations in order, starting at one. Keep the updated pin in rollback-resistant storage. Never replace it with a pin from the bundle sender after bootstrap.
+Recovery restores the root key only. It does not restore lost operational state or freshness floors. Keep the latest generation floors separately and complete an independent review before you return a restored authority to service.
+
+<!-- ndx-ste-mode: procedure -->
+
+## Make sure a bundle is valid without private state
+
+Before you import bundles on a verifier host, transfer the initial `pin.json` over an authenticated channel into a private directory.
+
+1. Import bundle generations in order, starting at generation 1:
 
 ```sh
 ndxctl -dir verifier bundle verify bundle-1.ndx
 ```
 
-The file contains public evidence framed with four-byte big-endian record lengths. The root signs the StaticBundle and the offline directory signs the snapshot and views. Treat a whole bundle as sensitive network metadata and give it only to authorized recipients. A device conflict persists quarantine evidence even when import fails. Offline verification cannot discover withdrawals that have not been delivered. The command verifies provisioning evidence only and does not open network sessions.
+2. Keep the updated `pin.json` in rollback-resistant storage.
+3. Never replace `pin.json` with a pin from the bundle sender after bootstrap.
+
+<!-- ndx-ste-mode: description -->
+
+A bundle stores public records framed with four-byte big-endian record lengths. The root signs `StaticBundle`, and the offline directory signs the snapshot and peer views.
+
+Treat the full bundle as sensitive network metadata and deliver it only to authorized recipients. When a device conflict occurs, `ndxctl` saves quarantine evidence even if the import fails. Offline verification cannot detect withdrawals that did not reach the verifier. This command checks provisioning records only and opens no network sessions.
+
+<!-- ndx-ste-mode: procedure -->
+
+## Run the Mode 0 proving demo
+
+Build a static executable and run it as an unprivileged Linux user, including on Alpine.
+
+1. Build the static binary and inspect its ELF headers:
+
+```sh
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -o "$TMPDIR/ndxctl" ./cmd/ndxctl
+file "$TMPDIR/ndxctl"
+readelf -d "$TMPDIR/ndxctl"
+```
+
+2. Run the two-process demo over loopback UDP:
+
+```sh
+"$TMPDIR/ndxctl" demo
+```
+
+3. If the host blocks UDP sockets, run the pipe transport variant:
+
+```sh
+"$TMPDIR/ndxctl" demo --pipes
+```
+
+<!-- ndx-ste-mode: description -->
+
+The demo provisions an ephemeral network and spawns a second copy of `ndxctl`. The parent passes the child's transport seeds, trust pin, and public bundle through an inherited pipe. Both processes bind WireGuard UDP only on IPv4 loopback and run HTTP/2 inside embedded IPv6 stacks.
+
+The demo tests `X25519MLKEM768` hybrid TLS, reverse-initiation denial, live stream cancellation during signed withdrawal, reconnect denial, and rollback rejection. It writes no provisioning files to disk. The `--pipes` option tests the encrypted overlay and HTTP/2 exchange over pipes only and does not qualify UDP connectivity.
+
+## Embed the overlay SDK
+
+Each principal uses its own `transport.Config`. The `Persist` callback saves the updated trust pin and any quarantine state in rollback-resistant storage.
+
+`ApplyBundle` imports signed generations in order and closes active streams when a generation changes. Callers reopen the engine when local credentials change. Peer endpoints come from explicit `DeviceID` entries or from authenticated WireGuard traffic. A custom `Bind` replaces the datagram transport.
+
+`service.Overlay` dials or listens for a signed TCP service, verb, and consequence class. Mode 0 supports C1 reads over HTTP/2. The transport binds the capability ID to the TLS transcript and checks both peer identities and SPKI pins. Application handlers must still enforce the approved HTTP method and path.
+
+`resolver.Resolver{Snapshot: engine.Snapshot}` answers viewer-scoped local names. Configure `Suffix` and `DNSStaleGrace` locally for each network. The defaults are `ndx.internal` and 72 hours for discovery only. To match the draft DNS profile limit of 300 seconds, set `DNSStaleGrace` to at most five minutes, or set a negative duration to disable stale answers. Authorization lookups and admission always require a current view.

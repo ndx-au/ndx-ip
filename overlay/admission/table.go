@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package admission
+
+import (
+	"errors"
+	"net/netip"
+	"slices"
+
+	"github.com/ndx-au/ndx-ip/core/capability"
+	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/overlay/address"
+	"github.com/ndx-au/ndx-ip/overlay/service"
+)
+
+type Peer struct {
+	service.PeerIdentity
+	Key         w.ID
+	AllowedIP   netip.Prefix
+	Label, Site w.Token
+}
+
+type rule struct {
+	source w.ID
+	ref    service.ServiceRef
+}
+
+// Table is immutable. Only the local viewer and its authorized peers are indexed.
+type Table struct {
+	local, network         w.ID
+	generation, start, end uint64
+	peers                  map[w.ID]Peer
+	byIP                   map[netip.Addr]w.ID
+	rules                  map[rule]service.VerifiedService
+	records                map[w.ID][]w.ServiceRecord
+	denied                 w.IDs
+}
+
+var denied = w.Fail(w.DENIED, "service admission")
+
+// Compile advances the caller's serialized trust pin on authenticated updates,
+// including withdrawals of the viewer itself.
+func Compile(pin *enrollment.Pin, raw []byte, local w.ID, now uint64) (*Table, error) {
+	records, err := enrollment.VerifyRecords(pin, raw, now)
+	if err != nil {
+		var issue *w.Error
+		if errors.As(err, &issue) && issue.Code == w.EQUIVOCATION {
+			pin.Quarantined = true
+		}
+		return nil, err
+	}
+	t := &Table{
+		local: local, network: pin.Network, generation: pin.Generation,
+		start: now, end: ^uint64(0), denied: slices.Clone(pin.Denied),
+		peers: map[w.ID]Peer{}, byIP: map[netip.Addr]w.ID{},
+		rules: map[rule]service.VerifiedService{}, records: map[w.ID][]w.ServiceRecord{},
+	}
+	if slices.Contains(t.denied, local) {
+		return nil, w.Fail(w.REVOKED, "local device")
+	}
+	sites := map[uint16]w.Token{}
+	for _, s := range records[pin.ManifestID].Body.Fields.(w.NetworkManifest).Sites {
+		sites[s.Subnet] = s.Label
+	}
+	var view w.PeerView
+	nodes := map[w.ID]Peer{}
+	pins := map[w.ID]bool{}
+	for _, r := range records {
+		t.end = min(t.end, r.Body.End)
+		switch x := r.Body.Fields.(type) {
+		case w.PeerView:
+			if x.Viewer == local {
+				view = x
+			}
+		case w.IPNodeRecord:
+			if pins[x.TLS] || x.TLS == (w.ID{}) {
+				return nil, w.Fail(w.COLLISION, "TLS pin")
+			}
+			pins[x.TLS] = true
+			inc := records[x.Incarnation].Body.Fields.(w.DeviceIncarnation)
+			b := records[inc.Binding].Body.Fields.(w.TransportKeyBinding)
+			host := address.Host(x.Address)
+			nodes[x.Device] = Peer{PeerIdentity: service.PeerIdentity{Device: x.Device, Incarnation: x.Incarnation, SPKI: x.TLS, Address: host.Addr()}, Key: b.WG, AllowedIP: host, Label: x.Label, Site: sites[x.Subnet]}
+		}
+	}
+	if view.Viewer != local || !nodes[local].Address.IsValid() {
+		return nil, denied
+	}
+	t.peers[local] = nodes[local]
+	t.byIP[nodes[local].Address] = local
+	visible := map[w.ID]bool{}
+	for _, route := range view.Routes {
+		c := records[route.Capability].Body.Fields.(w.IPCapability)
+		g := records[c.Grant].Body.Fields.(w.ServiceGrant)
+		s := records[g.Service].Body.Fields.(w.ServiceRecord)
+		src, dst := g.Client, g.Limits.Audience
+		loc := w.Locality(1)
+		if nodes[src].Site != nodes[dst].Site {
+			loc = 2
+		}
+		// Mode 0 supports bounded TCP inventory reads only. Higher classes
+		// require durable or online controls outside this implementation.
+		if s.Protocol != 6 || s.Class > 1 || capability.Authorize(c.Base.Limits, dst, g.Limits.Resource, "read", 1, loc) != nil {
+			continue
+		}
+		ref := service.ServiceRef{Provider: dst, Name: s.Name, Action: "read", Class: 1, Protocol: s.Protocol, Port: s.Port}
+		p := nodes[route.Device]
+		t.peers[p.Device] = p
+		t.byIP[p.Address] = p.Device
+		t.rules[rule{src, ref}] = service.VerifiedService{Ref: ref, Peer: p.PeerIdentity, Network: t.network, Capability: route.Capability, Grant: c.Grant, Generation: t.generation, Expires: t.end}
+		if !visible[g.Service] {
+			t.records[dst] = append(t.records[dst], s)
+			visible[g.Service] = true
+		}
+	}
+	return t, nil
+}
+
+func (t *Table) Local() Peer     { return t.peers[t.local] }
+func (t *Table) Expires() uint64 { return t.end }
+func (t *Table) Current(now uint64) error {
+	if now < t.start || now >= t.end {
+		return w.Fail(w.STALE, "view validity")
+	}
+	return nil
+}
+func (t *Table) Peers() []Peer {
+	var peers []Peer
+	for id, p := range t.peers {
+		if id != t.local {
+			peers = append(peers, p)
+		}
+	}
+	return peers
+}
+func (t *Table) Services(id w.ID) []w.ServiceRecord {
+	out := slices.Clone(t.records[id])
+	for i := range out {
+		out[i].Actions = slices.Clone(out[i].Actions)
+	}
+	return out
+}
+
+func (t *Table) Authorize(src w.ID, ref service.ServiceRef, now uint64) (service.VerifiedService, error) {
+	var zero service.VerifiedService
+	if err := t.Current(now); err != nil {
+		return zero, err
+	}
+	if slices.Contains(t.denied, src) || slices.Contains(t.denied, ref.Provider) {
+		return zero, w.Fail(w.REVOKED, "device")
+	}
+	v, ok := t.rules[rule{src, ref}]
+	if !ok {
+		return zero, denied
+	}
+	return v, nil
+}
+
+func (t *Table) Incoming(ip netip.Addr, ref service.ServiceRef, now uint64) (service.VerifiedService, error) {
+	if ref.Provider != t.local {
+		return service.VerifiedService{}, denied
+	}
+	return t.Authorize(t.byIP[ip], ref, now)
+}
+
+func (t *Table) AllowsTCP(src, dst netip.Addr, port uint16, now uint64) bool {
+	if t.Current(now) != nil {
+		return false
+	}
+	for k := range t.rules {
+		if k.source == t.byIP[src] && k.ref.Provider == t.byIP[dst] && uint16(k.ref.Port) == port {
+			return true
+		}
+	}
+	return false
+}

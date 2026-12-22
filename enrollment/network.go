@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/binary"
 	"errors"
 	"math"
 	"slices"
@@ -19,11 +18,13 @@ import (
 	"github.com/ndx-au/ndx-ip/core/crypto"
 	"github.com/ndx-au/ndx-ip/core/identity"
 	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/overlay/address"
 )
 
 // Pin is public trust state, provisioned independently of the transport.
 // Preserve it across restarts, including quarantined incarnation evidence.
 type Pin struct {
+	Quarantined                bool
 	Incarnations               map[string][]byte
 	Conflicts                  map[string][]byte
 	ManifestID                 w.ID
@@ -45,6 +46,7 @@ type Site struct {
 }
 
 type Node struct {
+	AdditionalServices                           [][]byte
 	Label, Site                                  w.Token
 	Seed, WG, TLS                                []byte
 	Genesis, Binding, Incarnation, Node, Service []byte
@@ -71,12 +73,7 @@ const year = 365 * 86400
 
 func randomID() (id w.ID) { rand.Read(id[:]); return }
 func Address(m w.NetworkManifest, subnet uint16, device w.ID, counter uint16) w.Address {
-	h := w.Digest("IID", []any{m.Zone, m.Network, subnet, device, counter})
-	var a w.Address
-	copy(a[:], m.Prefix[:])
-	binary.BigEndian.PutUint16(a[6:], subnet)
-	copy(a[8:], h[:8])
-	return a
+	return address.Derive(m, subnet, device, counter)
 }
 
 // issuer accumulates the first construction error. Callers publish only after success.
@@ -265,17 +262,9 @@ func (n *Network) Enroll(site, label w.Token, now uint64) (identity.DeviceID, er
 	node.Genesis, id = i.sign(node.Seed, 1, 1, w.GenesisIdentityDoc{Salt: randomID(), Initial: key.Public()})
 	i.end = n.End
 	m := w.NetworkManifest{Zone: n.Pin.Authority.Zone, Network: n.Pin.Network, Prefix: n.Pin.Prefix}
-	var a w.Address
-	var c uint16
-	for {
-		a = Address(m, s.Subnet, id, c)
-		if binary.BigEndian.Uint64(a[8:]) != 0 && !used[a] {
-			break
-		}
-		if c == 65535 {
-			return zero, w.Fail(w.COLLISION, "IID exhaustion")
-		}
-		c++
+	a, c, e := address.Allocate(m, s.Subnet, id, used)
+	if e != nil {
+		return zero, e
 	}
 	var instance w.Nonce
 	rand.Read(instance[:])
@@ -291,6 +280,41 @@ func (n *Network) Enroll(site, label w.Token, now uint64) (identity.DeviceID, er
 }
 
 func (n *Network) Grant(client, provider w.Token, now uint64) error {
+	return n.GrantService(client, provider, "inventory", now)
+}
+
+// AddService registers another bounded read endpoint on a provider.
+func (n *Network) AddService(provider, name w.Token, port w.Port, now uint64) error {
+	for j := range n.Nodes {
+		v := &n.Nodes[j]
+		if v.Label != provider {
+			continue
+		}
+		for _, raw := range append([][]byte{v.Service}, v.AdditionalServices...) {
+			r, err := w.Parse(raw)
+			if err != nil {
+				return err
+			}
+			s, ok := r.Body.Fields.(w.ServiceRecord)
+			if !ok {
+				return invalid
+			}
+			if s.Name == name || s.Port == port {
+				return w.Fail(w.COLLISION, "service")
+			}
+		}
+		i := issuer{now, n.End, nil}
+		raw, _ := i.sign(v.Seed, 35, 1, w.ServiceRecord{Node: i.id(v.Node), Name: name, Protocol: 6, Port: port, Actions: w.Verbs{"read"}, Class: 1})
+		if i.err != nil {
+			return i.err
+		}
+		v.AdditionalServices = append(v.AdditionalServices, raw)
+		return nil
+	}
+	return invalid
+}
+
+func (n *Network) GrantService(client, provider, name w.Token, now uint64) error {
 	var a, b Node
 	for _, v := range n.Nodes {
 		if v.Label == client {
@@ -309,7 +333,24 @@ func (n *Network) Grant(client, provider w.Token, now uint64) error {
 	}
 	i := issuer{now, n.End, nil}
 	holder, target := i.id(a.Genesis), i.id(b.Genesis)
-	service := i.id(b.Service)
+	var service w.ID
+	for _, raw := range append([][]byte{b.Service}, b.AdditionalServices...) {
+		r, err := w.Parse(raw)
+		if err != nil {
+			return err
+		}
+		s, ok := r.Body.Fields.(w.ServiceRecord)
+		if !ok {
+			return invalid
+		}
+		if s.Name == name {
+			service = r.Body.ID()
+			break
+		}
+	}
+	if service == (w.ID{}) {
+		return invalid
+	}
 	seq := uint64(len(n.Grants) + 1)
 	for _, v := range n.Grants {
 		r, e := w.Parse(v.Grant)
@@ -324,7 +365,7 @@ func (n *Network) Grant(client, provider w.Token, now uint64) error {
 			return w.Fail(w.COLLISION, "grant")
 		}
 	}
-	limits := w.Scope{Audience: target, Resource: capability.Resource(n.Pin.Network, target, "inventory"), Actions: w.Verbs{"read"}, Consequence: 1, Locality: 1}
+	limits := w.Scope{Audience: target, Resource: capability.Resource(n.Pin.Network, target, name), Actions: w.Verbs{"read"}, Consequence: 1, Locality: 1}
 	if a.Site != b.Site {
 		limits.Locality = 2
 	}
@@ -343,4 +384,39 @@ func (n *Network) Grant(client, provider w.Token, now uint64) error {
 func sorted(ids w.IDs) w.IDs {
 	slices.SortFunc(ids, func(a, b w.ID) int { return bytes.Compare(a[:], b[:]) })
 	return ids
+}
+
+// Revoke removes a device and all dependent grants from future bundles.
+// Build publishes the permanent denial in the next signed checkpoint.
+func (n *Network) Revoke(device w.ID) error {
+	var nodes []Node
+	var grants []Grant
+	for _, v := range n.Nodes {
+		r, err := w.Parse(v.Genesis)
+		if err != nil {
+			return err
+		}
+		if r.Body.ID() != device {
+			nodes = append(nodes, v)
+		}
+	}
+	if len(nodes) == len(n.Nodes) {
+		return invalid
+	}
+	for _, v := range n.Grants {
+		r, err := w.Parse(v.Grant)
+		if err != nil {
+			return err
+		}
+		g, ok := r.Body.Fields.(w.ServiceGrant)
+		if !ok {
+			return invalid
+		}
+		if g.Client != device && g.Limits.Audience != device {
+			grants = append(grants, v)
+		}
+	}
+	n.Nodes, n.Grants = nodes, grants
+	n.Pin.Denied = sorted(append(slices.Clone(n.Pin.Denied), device))
+	return nil
 }

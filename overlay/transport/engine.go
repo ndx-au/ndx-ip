@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package transport
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/tls"
+
+	"fmt"
+	"maps"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/overlay/admission"
+	"github.com/ndx-au/ndx-ip/overlay/service"
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+)
+
+type Config struct {
+	Device  w.ID
+	WG, TLS []byte
+	Pin     enrollment.Pin
+	// Persist must atomically save the new trust state before activation.
+	// Leave nil only for ephemeral runs.
+	Persist   func(enrollment.Pin) error
+	Endpoints map[w.ID]netip.AddrPort
+	Bind      conn.Bind
+	Port      uint16
+}
+
+type Engine struct {
+	mu        sync.Mutex
+	pin       enrollment.Pin
+	persist   func(enrollment.Pin) error
+	local     admission.Peer
+	endpoints map[w.ID]netip.AddrPort
+	cert      tls.Certificate
+	dev       *device.Device
+	stack     *netstack.Net
+	gate      *filter
+	table     *admission.Table
+	sessions  map[*tracked]w.ID
+	timer     *time.Timer
+	closed    bool
+}
+
+var _ service.Overlay = (*Engine)(nil)
+
+func now() uint64 { return uint64(time.Now().Unix()) }
+
+func Open(c Config, bundle []byte) (*Engine, error) {
+	last := c.Pin.Last
+	t, err := admission.Compile(&c.Pin, bundle, c.Device, now())
+	if err != nil && c.Persist != nil && (c.Pin.Quarantined || c.Pin.Last != last) {
+		if saveErr := c.Persist(c.Pin); saveErr != nil {
+			return nil, saveErr
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	local := t.Local()
+	key, err := ecdh.X25519().NewPrivateKey(c.WG)
+	if err != nil || w.ID(key.PublicKey().Bytes()) != local.Key {
+		return nil, w.Fail(w.TRUST, "WireGuard key")
+	}
+	cert, err := certificate(c.TLS, local.PeerIdentity)
+	if err != nil {
+		return nil, err
+	}
+	if c.Persist != nil {
+		if err = c.Persist(c.Pin); err != nil {
+			return nil, err
+		}
+	}
+	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{local.Address}, nil, 1280)
+	if err != nil {
+		return nil, err
+	}
+	if c.Bind == nil {
+		c.Bind = conn.NewDefaultBind()
+	}
+	e := &Engine{
+		pin: c.Pin, persist: c.Persist, local: local, endpoints: maps.Clone(c.Endpoints),
+		cert: cert, stack: stack, gate: &filter{Device: tun}, sessions: map[*tracked]w.ID{},
+	}
+	e.dev = device.NewDevice(e.gate, c.Bind, device.NewLogger(device.LogLevelSilent, ""))
+	settings := fmt.Sprintf("private_key=%x\n", c.WG)
+	if c.Port != 0 {
+		settings += fmt.Sprintf("listen_port=%d\n", c.Port)
+	}
+	if err = e.dev.IpcSet(settings); err == nil {
+		err = e.dev.Up()
+	}
+	if err == nil {
+		e.mu.Lock()
+		err = e.activate(t)
+		e.mu.Unlock()
+	}
+	if err != nil {
+		e.Close()
+		return nil, err
+	}
+	return e, nil
+}
+
+// Caller holds mu. Deny packets before tearing down sessions and routes.
+func (e *Engine) block() {
+	e.gate.reset(nil)
+	if e.timer != nil {
+		e.timer.Stop()
+	}
+	for c := range e.sessions {
+		c.Conn.Close()
+		delete(e.sessions, c)
+	}
+	e.dev.RemoveAllPeers()
+	e.table = nil
+}
+
+func (e *Engine) activate(t *admission.Table) error {
+	if t.Local() != e.local {
+		return w.Fail(w.TRUST, "local binding changed")
+	}
+	if err := t.Current(now()); err != nil {
+		return err
+	}
+	for _, p := range t.Peers() {
+		cfg := fmt.Sprintf("public_key=%x\nallowed_ip=%s\n", p.Key, p.AllowedIP)
+		if ep, ok := e.endpoints[p.Device]; ok {
+			if !ep.IsValid() || ep.Port() == 0 || ep.Addr().Zone() != "" {
+				e.block()
+				return w.Fail(w.POLICY, "endpoint")
+			}
+			cfg += "endpoint=" + ep.String() + "\n"
+		}
+		if err := e.dev.IpcSet(cfg); err != nil {
+			e.block()
+			return err
+		}
+	}
+	e.table = t
+	e.gate.reset(t)
+	e.timer = time.AfterFunc(time.Until(time.Unix(int64(t.Expires()), 0)), func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.table == t {
+			e.block()
+			e.table = t
+		} // retain only for stale discovery
+	})
+	return nil
+}
+
+// ApplyBundle invalidates every old-generation stream before activating
+// replacement routes. Revocations arrive in the linked signed checkpoint.
+func (e *Engine) ApplyBundle(raw []byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return net.ErrClosed
+	}
+	if e.pin.Quarantined {
+		return w.Fail(w.EQUIVOCATION, "quarantined")
+	}
+	pin := e.pin
+	t, err := admission.Compile(&pin, raw, e.local.Device, now())
+	if !pin.Quarantined && pin.Last == e.pin.Last && (err != nil || e.table != nil) {
+		return err
+	}
+	e.block()
+	e.pin = pin
+	if e.persist != nil {
+		if saveErr := e.persist(pin); saveErr != nil {
+			return saveErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return e.activate(t)
+}
+
+func (e *Engine) ApplyRevocation(bundle []byte) error { return e.ApplyBundle(bundle) }
+func (e *Engine) Snapshot() *admission.Table          { e.mu.Lock(); defer e.mu.Unlock(); return e.table }
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.closed {
+		e.closed = true
+		e.block()
+		e.dev.Close()
+	}
+	return nil
+}
+
+var unavailable = w.Fail(w.UNAVAILABLE, "inactive overlay")
+
+func (e *Engine) Identity() (service.PeerIdentity, error) {
+	t := e.Snapshot()
+	if t == nil {
+		return service.PeerIdentity{}, unavailable
+	}
+	if err := t.Current(now()); err != nil {
+		return service.PeerIdentity{}, err
+	}
+	return t.Local().PeerIdentity, nil
+}
+
+func (e *Engine) Verify(ref service.ServiceRef) (service.VerifiedService, error) {
+	t := e.Snapshot()
+	if t == nil {
+		return service.VerifiedService{}, unavailable
+	}
+	return t.Authorize(e.local.Device, ref, now())
+}
+
+type tracked struct {
+	net.Conn
+	engine *Engine
+}
+
+func (c *tracked) Close() error {
+	c.engine.mu.Lock()
+	delete(c.engine.sessions, c)
+	c.engine.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedService, server bool) (net.Conn, error) {
+	e.mu.Lock()
+	if e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil {
+		e.mu.Unlock()
+		raw.Close()
+		return nil, unavailable
+	}
+	c := &tracked{raw, e}
+	e.sessions[c] = v.Peer.Device
+	e.mu.Unlock()
+	cfg := config(e.cert, v.Peer, server)
+	// Bind the exact approved capability to the TLS transcript.
+	name := fmt.Sprintf("%x.%x.ndx.internal", v.Capability[:16], v.Capability[16:])
+	if server {
+		verify := cfg.VerifyConnection
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if cs.ServerName != name {
+				return w.Fail(w.DENIED, "capability mismatch")
+			}
+			return verify(cs)
+		}
+	} else {
+		cfg.ServerName = name
+	}
+	stream, err := handshake(ctx, c, cfg, server)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	e.mu.Lock()
+	_, active := e.sessions[c]
+	e.mu.Unlock()
+	if !active || now() >= v.Expires {
+		c.Close()
+		return nil, unavailable
+	}
+	return stream, nil
+}
+
+func (e *Engine) Dial(ctx context.Context, ref service.ServiceRef) (net.Conn, service.VerifiedService, error) {
+	v, err := e.Verify(ref)
+	if err != nil {
+		return nil, service.VerifiedService{}, err
+	}
+	raw, err := e.stack.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(v.Peer.Address, uint16(ref.Port)))
+	if err != nil {
+		return nil, service.VerifiedService{}, err
+	}
+	stream, err := e.secure(ctx, raw, v, false)
+	if err != nil {
+		return nil, service.VerifiedService{}, err
+	}
+	return stream, v, nil
+}
+
+type listener struct {
+	net.Listener
+	engine *Engine
+	ref    service.ServiceRef
+}
+
+func (e *Engine) Listen(ref service.ServiceRef) (service.Listener, error) {
+	t := e.Snapshot()
+	if t == nil {
+		return nil, unavailable
+	}
+	for _, p := range t.Peers() {
+		if _, err := t.Incoming(p.Address, ref, now()); err == nil {
+			l, err := e.stack.ListenTCPAddrPort(netip.AddrPortFrom(e.local.Address, uint16(ref.Port)))
+			if err != nil {
+				return nil, err
+			}
+			return &listener{l, e, ref}, nil
+		}
+	}
+	return nil, w.Fail(w.DENIED, "listener")
+}
+func (l *listener) Accept() (net.Conn, error) {
+	stream, _, err := l.AcceptVerified()
+	return stream, err
+}
+
+func (l *listener) AcceptVerified() (net.Conn, service.VerifiedService, error) {
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			return nil, service.VerifiedService{}, err
+		}
+		t := l.engine.Snapshot()
+		if t != nil {
+			v, err := t.Incoming(raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(), l.ref, now())
+			if err == nil {
+				stream, err := l.engine.secure(context.Background(), raw, v, true)
+				if err == nil {
+					return stream, v, nil
+				}
+				continue
+			}
+		}
+		raw.Close()
+	}
+}

@@ -54,6 +54,9 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 		}
 		for _, target := range imports {
 			if !within(target, modulePath) {
+				if source == modulePath+"/overlay/transport" && within(target, "golang.zx2c4.com/wireguard") {
+					continue
+				}
 				if target == "github.com/fxamacker/cbor/v2" && source == modulePath+"/core/wire" {
 					continue
 				}
@@ -202,6 +205,11 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 	t.Run("unapproved-external-import", func(t *testing.T) {
 		if len(validateBoundaries(importGraph{modulePath + "/overlay": {"github.com/fxamacker/cbor/v2"}}, nil)) != 1 {
 			t.Fatal("CBOR escaped wire package")
+		}
+		for _, source := range []string{"core/wire", "overlay/service", "overlay/transportextra", "cmd/ndxctl"} {
+			if len(validateBoundaries(importGraph{modulePath + "/" + source: {"golang.zx2c4.com/wireguard/device"}}, nil)) != 1 {
+				t.Fatal(source)
+			}
 		}
 		graph := importGraph{modulePath + "/core/identity": {"example.com/unapproved/package"}}
 		if violations := validateBoundaries(graph, nil); len(violations) != 1 {

@@ -199,18 +199,24 @@ func (e *evidence) verifyObjects(now uint64) error {
 		}
 		e.visible[n.Device] = ids
 	}
-	services := map[w.ID]w.ID{}
+	services := map[w.ID]w.IDs{}
 	for _, id := range e.byKind[35] {
 		r := rec[id]
 		s := r.Body.Fields.(w.ServiceRecord)
 		n, ok := rec[s.Node].Body.Fields.(w.IPNodeRecord)
-		if !ok || services[n.Device] != (w.ID{}) {
+		if !ok {
 			return invalid
 		}
 		if err := crypto.Verify(r, keys[n.Device]); err != nil {
 			return err
 		}
-		services[n.Device] = id
+		for _, other := range services[n.Device] {
+			prior := rec[other].Body.Fields.(w.ServiceRecord)
+			if prior.Name == s.Name || prior.Protocol == s.Protocol && prior.Port == s.Port {
+				return w.Fail(w.COLLISION, "service")
+			}
+		}
+		services[n.Device] = append(services[n.Device], id)
 		used[id] = true
 	}
 	for _, id := range e.byKind[9] {
@@ -244,7 +250,7 @@ func (e *evidence) verifyObjects(now uint64) error {
 	for dev, ids := range e.visible {
 		base[dev] = slices.Clone(ids)
 		if service, ok := services[dev]; ok {
-			base[dev] = append(base[dev], service)
+			base[dev] = append(base[dev], service...)
 		}
 		e.visible[dev] = slices.Clone(base[dev])
 	}
@@ -268,7 +274,7 @@ func (e *evidence) verifyObjects(now uint64) error {
 			return invalid
 		}
 		a, b := g.Client, g.Limits.Audience
-		if a == b || keys[a] == nil || keys[b] == nil || services[b] != g.Service || p.Cert.Operator != paths[p.Operator.Subnet].Cert.Operator {
+		if a == b || keys[a] == nil || keys[b] == nil || !slices.Contains(services[b], g.Service) || p.Cert.Operator != paths[p.Operator.Subnet].Cert.Operator {
 			return invalid
 		}
 		if err := capability.VerifyGrant(p, rec[nodes[b]], rec[g.Service], rec[c.Grant], keys[b], now); err != nil {
@@ -347,6 +353,7 @@ func (n *Network) Build(now uint64) ([]byte, error) {
 	}
 	for _, v := range n.Nodes {
 		raws = append(raws, v.Genesis, v.Incarnation, v.Binding, v.Node, v.Service)
+		raws = append(raws, v.AdditionalServices...)
 	}
 	for _, g := range n.Grants {
 		raws = append(raws, g.Cert, g.Lease, g.Grant, g.Capability)
@@ -357,7 +364,7 @@ func (n *Network) Build(now uint64) ([]byte, error) {
 	}
 	seq := n.Sequence + 1
 	i := issuer{now, min(now+86400, n.End), nil}
-	cp, cid := i.sign(n.Seed, 11, seq, w.AuthorityCheckpoint{Zone: e.manifest.Zone, Previous: w.Optional(n.Checkpoint)})
+	cp, cid := i.sign(n.Seed, 11, seq, w.AuthorityCheckpoint{Zone: e.manifest.Zone, Previous: w.Optional(n.Checkpoint), Denied: n.Pin.Denied, Floors: n.Pin.Floors})
 	live := e.live(cid)
 	snapshot, sid := i.sign(n.Offline, 42, seq, w.ZoneCheckpoint{Network: n.Pin.Network, Previous: w.Optional(n.Snapshot), Checkpoint: cid, Live: live})
 	raws = append(raws, cp, snapshot)
@@ -393,8 +400,22 @@ func (n *Network) Build(now uint64) ([]byte, error) {
 // the updated pin atomically before activating views. An authenticated
 // incarnation conflict also updates quarantine evidence on error.
 func Verify(pin *Pin, data []byte, now uint64) error {
+	return verify(pin, data, now, nil)
+}
+
+// VerifyRecords exposes exactly the records checked by Verify on success.
+func VerifyRecords(pin *Pin, data []byte, now uint64) (map[w.ID]w.Record, error) {
+	var records map[w.ID]w.Record
+	err := verify(pin, data, now, &records)
+	return records, err
+}
+
+func verify(pin *Pin, data []byte, now uint64, out *map[w.ID]w.Record) error {
 	if pin == nil {
 		return invalid
+	}
+	if pin.Quarantined {
+		return w.Fail(w.EQUIVOCATION, "quarantined signer")
 	}
 	if now < pin.VerifiedAt {
 		return w.Fail(w.STALE, "clock regression")
@@ -480,6 +501,9 @@ func Verify(pin *Pin, data []byte, now uint64) error {
 	pin.Snapshot = sid
 	pin.Checkpoint = cid
 	pin.Manifest = e.records[b.Manifest].Body.Sequence
+	if out != nil {
+		*out = e.records
+	}
 	return nil
 }
 

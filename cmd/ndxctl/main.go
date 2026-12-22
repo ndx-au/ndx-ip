@@ -27,7 +27,8 @@ const usage = `ndxctl [-dir PRIVATE_DIRECTORY] COMMAND
   enroll SITE NODE
   grant CLIENT PROVIDER
   bundle build
-  bundle verify FILE`
+  bundle verify FILE
+  demo [--pipes]`
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -110,6 +111,9 @@ func run(args []string) error {
 		return nil
 	}
 	a := flags.Args()
+	if len(a) > 0 && a[0] == "demo" {
+		return demo(a[1:])
+	}
 	if len(a) == 0 {
 		return errors.New(usage)
 	}
