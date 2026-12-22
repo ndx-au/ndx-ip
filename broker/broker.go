@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package broker exposes bounded service operations over authenticated local IPC.
+package broker
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/ndx-au/ndx-ip/core/identity"
+	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/overlay/resolver"
+	"github.com/ndx-au/ndx-ip/overlay/service"
+	"github.com/ndx-au/ndx-ip/overlay/transport"
+)
+
+const (
+	prefix      = "/broker/v1/"
+	nonceHeader = "Ndx-Request-Id"
+	maxBody     = 1 << 20
+)
+
+type Summary struct {
+	DeviceID    string     `json:"device_id"`
+	Incarnation w.ID       `json:"incarnation"`
+	SPKI        w.ID       `json:"spki"`
+	Address     netip.Addr `json:"address"`
+	Generation  uint64     `json:"generation"`
+	Peers       int        `json:"peers"`
+}
+type Discovery struct {
+	DeviceID string            `json:"device_id"`
+	Services []w.ServiceRecord `json:"services"`
+	Stale    bool              `json:"stale"`
+}
+type Call struct {
+	TargetDeviceID string  `json:"target_device_id,omitempty"`
+	Name           string  `json:"name,omitempty"`
+	ServiceName    w.Token `json:"service_name"`
+	Action         w.Token `json:"action"`
+	Consequence    w.Class `json:"consequence"`
+}
+type verification struct {
+	service.ServiceRef
+	Evidence []byte `json:"evidence,omitempty"`
+}
+type Response struct {
+	Status  int         `json:"status"`
+	Headers http.Header `json:"headers"`
+	Body    []byte      `json:"body"`
+}
+
+// Service access is restricted to Call, even for in-process interface users.
+type restrictedStreams struct{}
+
+func (restrictedStreams) Dial(context.Context, service.ServiceRef) (net.Conn, service.VerifiedService, error) {
+	return nil, service.VerifiedService{}, denied
+}
+func (restrictedStreams) Listen(service.ServiceRef) (service.Listener, error) { return nil, denied }
+
+type Server struct {
+	restrictedStreams
+	engine  *transport.Engine
+	slots   chan struct{}
+	mu      sync.Mutex
+	pending map[string]time.Time
+}
+
+func New(e *transport.Engine) *Server {
+	return &Server{engine: e, slots: make(chan struct{}, 32), pending: make(map[string]time.Time)}
+}
+
+var _ service.Overlay = (*Server)(nil)
+
+func (s *Server) Identity() (service.PeerIdentity, error) { return s.engine.Identity() }
+func (s *Server) Verify(ref service.ServiceRef) (service.VerifiedService, error) {
+	return s.engine.Verify(ref)
+}
+
+// Close deactivates the engine. Cancel the Serve context to stop accepting IPC.
+func (s *Server) Close() error { return s.engine.Close() }
+
+// Serve takes ownership of l. Injected listeners must authenticate their callers.
+func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	h := &http.Server{
+		Handler: s, ReadTimeout: 5 * time.Second, WriteTimeout: 35 * time.Second,
+		IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	stop := context.AfterFunc(ctx, func() { h.Close() })
+	defer stop()
+	defer h.Close()
+	err := h.Serve(l)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// Single-use IDs expire on timeout or daemon restart.
+func (s *Server) issue() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for k, end := range s.pending {
+		if !end.After(now) {
+			delete(s.pending, k)
+		}
+	}
+	if len(s.pending) >= 1024 {
+		return ""
+	}
+	id := rand.Text()
+	s.pending[id] = now.Add(30 * time.Second)
+	return id
+}
+func (s *Server) consume(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	end := s.pending[id]
+	delete(s.pending, id)
+	return time.Now().Before(end)
+}
+
+var denied = w.Fail(w.DENIED, "broker policy")
+
+func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
+	out.Header().Set("Cache-Control", "no-store")
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	default:
+		http.Error(out, "LIMIT", 429)
+		return
+	}
+	if r.URL.IsAbs() || r.URL.RawPath != "" {
+		http.Error(out, "POLICY", 403)
+		return
+	}
+	result, err := s.dispatch(out, r)
+	if err != nil {
+		code := w.DENIED
+		if e, ok := errors.AsType[*w.Error](err); ok {
+			code = e.Code
+		}
+		http.Error(out, code.String(), 403)
+		return
+	}
+	out.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(out).Encode(result)
+}
+
+func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error) {
+	now := uint64(time.Now().Unix())
+	res := resolver.Resolver{Snapshot: s.engine.Snapshot}
+	switch r.Method + " " + r.URL.Path {
+	case "GET " + prefix + "identity":
+		t := s.engine.Snapshot()
+		if t == nil {
+			return nil, denied
+		}
+		if err := t.Current(now); err != nil {
+			return nil, err
+		}
+		p := t.Local()
+		id := s.issue()
+		if id == "" {
+			return nil, w.Fail(w.LIMIT, "request IDs")
+		}
+		out.Header().Set(nonceHeader, id)
+		return Summary{identity.DeviceID(p.Device).String(), p.Incarnation, p.SPKI, p.Address, t.Generation(), len(t.Peers())}, nil
+	case "GET " + prefix + "resolve":
+		a, err := res.Discover(r.URL.Query().Get("name"), now)
+		if err != nil {
+			return nil, err
+		}
+		return Discovery{identity.DeviceID(a.Device).String(), a.Services, a.Stale}, nil
+	case "POST " + prefix + "verify", "POST " + prefix + "call":
+		if r.URL.RawQuery != "" || !s.consume(r.Header.Get(nonceHeader)) {
+			return nil, w.Fail(w.REPLAY, "request ID")
+		}
+		limit := int64(8192)
+		if r.URL.Path == prefix+"verify" {
+			limit += 2 * w.MaxWire
+		}
+		d := json.NewDecoder(http.MaxBytesReader(out, r.Body, limit))
+		d.DisallowUnknownFields()
+		if r.URL.Path == prefix+"verify" {
+			var ref verification
+			if d.Decode(&ref) != nil || d.Decode(new(any)) != io.EOF {
+				return nil, denied
+			}
+			if ref.Evidence != nil {
+				t := s.engine.Snapshot()
+				if t == nil {
+					return nil, denied
+				}
+				return t.VerifyEvidence(ref.ServiceRef, ref.Evidence, uint64(time.Now().Unix()))
+			}
+			return s.Verify(ref.ServiceRef)
+		}
+		var c Call
+		if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
+			return nil, denied
+		}
+		if (c.Name == "") == (c.TargetDeviceID == "") || c.Action != "read" || !segment.MatchString(string(c.ServiceName)) {
+			return nil, denied
+		}
+		view := s.engine.Snapshot()
+		if view == nil {
+			return nil, denied
+		}
+		var id w.ID
+		if c.Name != "" {
+			a, err := res.Lookup(c.Name, now)
+			if err != nil {
+				return nil, err
+			}
+			id = a.Device
+		} else {
+			dev, err := identity.ParseDeviceID(c.TargetDeviceID)
+			if err != nil {
+				return nil, denied
+			}
+			id = w.ID(dev)
+		}
+		t := s.engine.Snapshot()
+		if t != view {
+			return nil, denied
+		}
+		for _, record := range t.Services(id) {
+			if record.Name == c.ServiceName && record.Protocol == 6 {
+				ref := service.ServiceRef{Provider: id, Name: record.Name, Action: c.Action, Class: c.Consequence, Protocol: record.Protocol, Port: record.Port}
+				decision, err := view.Authorize(view.Local().Device, ref, uint64(time.Now().Unix()))
+				if err != nil {
+					return nil, err
+				}
+				return s.call(r.Context(), decision)
+			}
+		}
+	}
+	return nil, denied
+}
+
+var segment = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*$`)
+
+func (s *Server) call(ctx context.Context, decision service.VerifiedService) (Response, error) {
+	ref := decision.Ref
+	var zero Response
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// A fresh transport prevents HTTP/2 reuse across capability boundaries.
+	tr := &http.Transport{ForceAttemptHTTP2: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
+		DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			conn, current, err := s.engine.Dial(ctx, ref)
+			if err == nil && current != decision {
+				conn.Close()
+				return nil, denied
+			}
+			return conn, err
+		}}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://overlay.ndx.internal/"+string(ref.Name), nil)
+	if err != nil {
+		return zero, denied
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		return zero, err
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 2 || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
+		return zero, denied
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return zero, err
+	}
+	if len(body) > maxBody {
+		return zero, w.Fail(w.LIMIT, "response")
+	}
+	if current, err := s.engine.Verify(ref); err != nil || current != decision {
+		return zero, denied
+	}
+	return Response{resp.StatusCode, resp.Header, body}, nil
+}

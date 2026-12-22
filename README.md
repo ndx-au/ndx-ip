@@ -23,7 +23,7 @@ The Go module splits embeddable client packages from server and host binaries:
 - [`cmd/ndxctl`](cmd/ndxctl/README.md): CLI for network genesis, 2-of-3 encrypted root recovery, enrollment, Mode 0 signed bundles, and the static proving demo.
 - [`cmd/ndx-ipd`](cmd/ndx-ipd/README.md): Standalone and high-availability directory and DNS server.
 - [`cmd/ndx-relay`](cmd/ndx-relay/README.md): Encrypted WireGuard datagram relay with zero customer decryption keys.
-- `cmd/ndx-netd`: Optional out-of-process identity broker and host networking agent.
+- [`cmd/ndx-netd`](cmd/ndx-netd/README.md): Optional out-of-process identity broker and host networking agent.
 
 <!-- ndx-ste-mode: procedure -->
 

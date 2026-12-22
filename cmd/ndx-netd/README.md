@@ -1,0 +1,99 @@
+# ndx-netd
+
+The broker gives one client UID access to the services of one enrolled device.
+The broker keeps the WireGuard key and the TLS seed.
+The client needs only the socket path.
+The broker does not need the device identity seed.
+
+## Prepare the daemon
+
+1. Create a private directory for the daemon with mode `0700`.
+2. Put the device state in a JSON file with mode `0600` in this directory.
+3. Create a separate directory for the socket under a trusted path.
+4. Give the daemon ownership of both directories.
+5. Give the client search access to the socket directory only.
+6. On Linux, use a separate client UID for key isolation.
+
+The daemon must have permission to assign the socket to the client UID.
+The socket mode is `0600`. Linux checks `SO_PEERCRED` on each connection.
+Other systems support only the daemon UID and use file permissions.
+Processes with the same UID can read the same private files.
+
+## Device state
+
+The enrollment system supplies these fields for one device.
+The daemon saves the updated trust pin in the same file before activation.
+
+| Field | Value |
+| --- | --- |
+| `DeviceID` | Canonical `ndi:` identifier |
+| `WG` | Base64 encoding of the 32-byte WireGuard private key |
+| `TLS` | Base64 encoding of the 32-byte Ed25519 transport seed |
+| `Pin` | JSON representation of the independent `enrollment.Pin` |
+| `Endpoints` | Map from peer `ndi:` identifiers to numeric UDP addresses with ports |
+| `Port` | Local UDP port, or zero for automatic selection |
+| `Stream` | HTTPS URL for `/v3/stream` in Mode 1 or Mode 2 |
+| `CA`, `Cert`, `Key` | Paths to the trusted CA, client certificate and private key in PEM format for the directory |
+
+## Start the daemon
+
+For Mode 0, supply the signed bundle.
+
+```sh
+ndx-netd --version
+ndx-netd serve --socket /run/ndx/ip.sock --uid 1001 \
+  --state /var/lib/ndx/device.json --bundle /var/lib/ndx/view.cbor
+```
+
+For Mode 1 or Mode 2, set `Pin.OnlineMode` to the enrolled mode.
+Supply the directory fields in the state file.
+Omit `--bundle`.
+
+```sh
+ndx-netd serve --socket /run/ndx/ip.sock --uid 1001 \
+  --state /var/lib/ndx/device.json
+```
+
+The daemon waits for the first authenticated view.
+It applies each update to the active engine.
+If the stream fails, the daemon stops. Restart the daemon to obtain a fresh view.
+
+## Call a service
+
+Use `broker.NewClient(path)` in Go. Close the client after use.
+
+```go
+client := broker.NewClient("/run/ndx/ip.sock")
+defer client.Close()
+result, err := client.Call(ctx, broker.Call{
+    Name: "provider.default.ndx.internal",
+    ServiceName: "inventory", Action: "read", Consequence: 1,
+})
+```
+
+Other clients can use HTTP over the Unix socket.
+All paths start with `/broker/v1/`.
+
+| Request | Result |
+| --- | --- |
+| `GET identity` | Public device identity, incarnation, generation and peer count |
+| `GET resolve?name=provider.default.ndx.internal` | Device ID, services and discovery status |
+| `POST verify` | Current decision for a JSON `service.ServiceRef` and optional base64 `evidence` |
+| `POST call` | HTTP status, headers and base64 body |
+
+Before each POST, get the `Ndx-Request-Id` header from a new identity response.
+Send that header once within 30 seconds.
+Use this JSON body for an inventory call.
+
+```json
+{"name":"provider.default.ndx.internal","service_name":"inventory","action":"read","consequence":1}
+```
+
+To use a device ID, replace `name` with `target_device_id`.
+A stale discovery result cannot authorize a call.
+The broker compares evidence with the exact signed grant or capability in the current view.
+Each approved read uses HTTP/2 over hybrid TLS 1.3 and WireGuard.
+The broker selects the port and sends `GET /<service_name>`.
+It rejects redirects as dial targets and never follows them.
+It limits each response body to 1 MiB and each call to 30 seconds.
+Policy failures return HTTP 403.

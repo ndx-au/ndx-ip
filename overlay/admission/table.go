@@ -3,6 +3,7 @@
 package admission
 
 import (
+	"crypto/sha256"
 	"errors"
 	"net/netip"
 	"slices"
@@ -28,6 +29,7 @@ type rule struct {
 
 // Table is immutable. Only the local viewer and its authorized peers are indexed.
 type Table struct {
+	evidence               map[w.ID][32]byte
 	handles                w.Handles
 	local, network         w.ID
 	generation, start, end uint64
@@ -74,7 +76,8 @@ func (t *Table) Network() w.ID      { return t.network }
 
 func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uint64) (*Table, error) {
 	t := &Table{
-		ids: map[serviceKey]w.ID{}, local: local, network: pin.Network, generation: pin.Generation,
+		evidence: make(map[w.ID][32]byte),
+		ids:      map[serviceKey]w.ID{}, local: local, network: pin.Network, generation: pin.Generation,
 		start: now, end: ^uint64(0), denied: slices.Clone(pin.Denied),
 		peers: map[w.ID]Peer{}, byIP: map[netip.Addr]w.ID{},
 		rules: map[rule]service.VerifiedService{}, records: map[w.ID][]w.ServiceRecord{},
@@ -136,6 +139,13 @@ func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uin
 		p := nodes[route.Device]
 		t.peers[p.Device] = p
 		t.byIP[p.Address] = p.Device
+		for _, id := range []w.ID{route.Capability, c.Grant} {
+			raw, err := records[id].Marshal()
+			if err != nil {
+				return nil, err
+			}
+			t.evidence[id] = sha256.Sum256(raw)
+		}
 		t.rules[rule{src, ref}] = service.VerifiedService{Ref: ref, Peer: p.PeerIdentity, Network: t.network, Capability: route.Capability, Grant: c.Grant, Generation: t.generation, Expires: t.end}
 		if !visible[g.Service] {
 			t.records[dst] = append(t.records[dst], s)
@@ -217,4 +227,18 @@ func (t *Table) Handles(now uint64) w.Handles {
 		return nil
 	}
 	return slices.Clone(t.handles)
+}
+
+// VerifyEvidence binds a signed envelope, including its signatures, to the
+// exact grant or capability authenticated when this view was compiled.
+func (t *Table) VerifyEvidence(ref service.ServiceRef, raw []byte, now uint64) (service.VerifiedService, error) {
+	v, err := t.Authorize(t.local, ref, now)
+	if err != nil {
+		return service.VerifiedService{}, err
+	}
+	sum := sha256.Sum256(raw)
+	if sum != t.evidence[v.Capability] && sum != t.evidence[v.Grant] {
+		return service.VerifiedService{}, denied
+	}
+	return v, nil
 }
