@@ -10,7 +10,7 @@ NDX-IP provides customer-owned cryptographic device identities (`ndi:`), determi
 - `overlay/` — Embeddable pure-Go (`CGO_ENABLED=0`) userspace IPv6 overlay (`wireguard-go` + `gvisor/netstack`), capability-gated peer admission, mandatory hybrid PQ TLS 1.3, and local resolver.
 - `relay/` — Encrypted WebSocket relay (`ndx-relay.v1`) and `HybridBind` direct-UDP + relay transport adapter.
 - `directory/` — Replicated directory state (`etcd/raft` + `bbolt`), scoped `PeerView` publication, streaming `ZoneDelta`, and local `*.ndx.internal` DNS (`miekg/dns`).
-- `cmd/ndxctl` — Network genesis, 2-of-3 encrypted root recovery, enrollment, and Mode 0 signed bundle tooling.
+- [`cmd/ndxctl`](cmd/ndxctl/README.md) — Network genesis, 2-of-3 encrypted root recovery, enrollment, and Mode 0 signed bundle tooling.
 - `cmd/ndx-ipd` — Standalone and HA directory + authoritative DNS server.
 - `cmd/ndx-relay` — Stateless-storage encrypted WireGuard datagram relay.
 - `cmd/ndx-netd` — Optional out-of-process identity/transport broker and host networking agent.

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,13 +26,37 @@ func within(path, root string) bool {
 }
 
 // validateBoundaries applies the same policy to repository and control graphs.
-// Bootstrap dependencies are limited to this module and the standard library.
 // Any future external dependency requires an explicit policy review here.
 func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 	var violations []string
 	for source, imports := range graph {
+		// Traverse module-local helpers as well, retaining the original caller's
+		// restrictions. External imports are checked only at their direct edge.
+		pending := slices.Clone(imports)
+		seen := map[string]bool{source: true}
+		for len(pending) > 0 {
+			dep := pending[0]
+			pending = pending[1:]
+			if seen[dep] || !within(dep, modulePath) {
+				continue
+			}
+			seen[dep] = true
+			for _, child := range graph[dep] {
+				if within(child, modulePath) {
+					pending = append(pending, child)
+				}
+			}
+		}
+		for dep := range seen {
+			if dep != source && !slices.Contains(imports, dep) {
+				imports = append(slices.Clone(imports), dep)
+			}
+		}
 		for _, target := range imports {
 			if !within(target, modulePath) {
+				if target == "github.com/fxamacker/cbor/v2" && source == modulePath+"/core/wire" {
+					continue
+				}
 				if !standard[target] {
 					violations = append(violations, fmt.Sprintf("%s -> %s: unapproved external import", source, target))
 				}
@@ -168,7 +193,16 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 			})
 		}
 	}
+	t.Run("transitive-internal", func(t *testing.T) {
+		graph := importGraph{modulePath + "/core/wire": {modulePath + "/internal/helper"}, modulePath + "/internal/helper": {modulePath + "/directory"}}
+		if len(validateBoundaries(graph, nil)) != 1 {
+			t.Fatal("indirect directory import accepted")
+		}
+	})
 	t.Run("unapproved-external-import", func(t *testing.T) {
+		if len(validateBoundaries(importGraph{modulePath + "/overlay": {"github.com/fxamacker/cbor/v2"}}, nil)) != 1 {
+			t.Fatal("CBOR escaped wire package")
+		}
 		graph := importGraph{modulePath + "/core/identity": {"example.com/unapproved/package"}}
 		if violations := validateBoundaries(graph, nil); len(violations) != 1 {
 			t.Fatalf("unapproved import must be rejected, got %v", violations)
@@ -187,6 +221,7 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 
 func TestPackageBoundaryAllowedControl(t *testing.T) {
 	graph := importGraph{
+		modulePath + "/core/wire":         {"github.com/fxamacker/cbor/v2"},
 		modulePath + "/core/identity":     {modulePath + "/core/wire", "fmt"},
 		modulePath + "/overlay/transport": {modulePath + "/core/identity", modulePath + "/overlay/address"},
 		modulePath + "/directory/state":   {modulePath + "/core/identity", modulePath + "/overlay/address"},

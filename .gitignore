@@ -22,3 +22,9 @@ coverage.txt
 *.pem
 *.db
 .tmp/
+
+# Offline provisioning state and recovery material
+.ndx/
+*.ndx
+share-[123].json
+recovery.json
