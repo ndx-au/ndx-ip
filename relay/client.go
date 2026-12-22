@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	crypto "github.com/ndx-au/ndx-ip/core/crypto"
+	w "github.com/ndx-au/ndx-ip/core/wire"
+)
+
+type ClientConfig struct {
+	URL string
+	Pin w.ID
+	Key crypto.KeyPair
+	// Grant must return a fresh, operator-signed grant on every reconnect.
+	Grant func(context.Context) (w.Record, error)
+	// DialContext supports socket-free listeners without weakening TLS.
+	DialContext func(context.Context, string, string) (net.Conn, error)
+}
+type Client struct {
+	mu      sync.Mutex
+	cfg     ClientConfig
+	ws      *websocket.Conn
+	handle  w.Nonce
+	expires uint64
+	state   tls.ConnectionState
+	retry   time.Time
+}
+
+func NewClient(c ClientConfig) (*Client, error) {
+	u, e := url.Parse(c.URL)
+	if e != nil || u.Scheme != "wss" || u.Path != "/v1/relay" || u.User != nil || c.Pin == (w.ID{}) || c.Grant == nil || len(c.Key.Public()) != 1 || c.Key.Public()[0].Algorithm != 1 {
+		return nil, denied
+	}
+	return &Client{cfg: c}, nil
+}
+
+// Connect completes a fresh exporter-bound authentication exchange.
+func (c *Client) Connect(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ws != nil {
+		return nil
+	}
+	if time.Now().Before(c.retry) {
+		return denied
+	}
+	cfg := TLSConfig()
+	cfg.InsecureSkipVerify = true // The provisioned SPKI is the trust anchor.
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if e := hybrid(cs); e != nil {
+			return e
+		}
+		if SPKI(cs) != c.cfg.Pin || len(cs.PeerCertificates) == 0 {
+			return denied
+		}
+		cert := cs.PeerCertificates[0]
+		if time.Now().Before(cert.NotBefore) || !time.Now().Before(cert.NotAfter) {
+			return denied
+		}
+		return nil
+	}
+	tr := &http.Transport{TLSClientConfig: cfg, DialContext: c.cfg.DialContext, ForceAttemptHTTP2: false, DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return denied }}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ws, resp, e := websocket.Dial(ctx, c.cfg.URL, &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{Subprotocol}, CompressionMode: websocket.CompressionDisabled})
+	if e != nil {
+		return e
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			ws.CloseNow()
+		}
+	}()
+	ws.SetReadLimit(4116)
+	if ws.Subprotocol() != Subprotocol || resp.TLS == nil {
+		return denied
+	}
+	hello, e := read(ctx, ws)
+	if e != nil {
+		return e
+	}
+	if hello.Type != 1 {
+		return denied
+	}
+	var h []wRaw
+	if w.Decode(hello.Payload, &h) != nil {
+		return denied
+	}
+	var challenge w.ID
+	if w.Decode(h[0], &challenge) != nil {
+		return denied
+	}
+	grant, e := c.cfg.Grant(ctx)
+	if e != nil {
+		return e
+	}
+	g, valid := grant.Body.Fields.(w.RelayGrant)
+	if !valid || g.Server != c.cfg.Pin || grant.Body.ValidAt(unix()) != nil || grant.Body.End-grant.Body.Start > 60 {
+		return denied
+	}
+	exp, e := exporter(resp.TLS)
+	if e != nil {
+		return e
+	}
+	now := unix()
+	proof, e := c.cfg.Key.Sign(w.Body{Kind: 44, Suite: 1, Sequence: 1, Start: now, End: now + 30, Fields: w.RelayProof{Challenge: challenge, Grant: grant.Body.ID(), Exporter: exp}})
+	if e != nil {
+		return e
+	}
+	if e = write(ctx, ws, control(2, grant, proof)); e != nil {
+		return e
+	}
+	ready, e := read(ctx, ws)
+	if e != nil {
+		return e
+	}
+	if ready.Type != 3 {
+		return denied
+	}
+	var r []wRaw
+	if w.Decode(ready.Payload, &r) != nil || w.Decode(r[0], &c.handle) != nil || w.Decode(r[1], &c.expires) != nil || c.expires > grant.Body.End || c.expires <= unix() {
+		return denied
+	}
+	c.ws = ws
+	c.state = *resp.TLS
+	ok = true
+	return nil
+}
+func (c *Client) Handle() w.Nonce               { c.mu.Lock(); defer c.mu.Unlock(); return c.handle }
+func (c *Client) TLSState() tls.ConnectionState { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ws != nil {
+		c.ws.CloseNow()
+		c.ws = nil
+	}
+	c.handle = w.Nonce{}
+	return nil
+}
+func (c *Client) drop(ws *websocket.Conn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ws == ws {
+		c.ws = nil
+		c.handle = w.Nonce{}
+	}
+	ws.CloseNow()
+}
+func (c *Client) Send(ctx context.Context, h w.Nonce, p []byte) error {
+	c.mu.Lock()
+	ws := c.ws
+	end := c.expires
+	c.mu.Unlock()
+	if ws == nil || unix() >= end {
+		return net.ErrClosed
+	}
+	e := write(ctx, ws, w.RelayFrame{Type: 4, Handle: h, Payload: p})
+	if e != nil {
+		c.drop(ws)
+	}
+	return e
+}
+
+// Receive has one owner. After a disconnect it reconnects with fresh challenge,
+// exporter, grant and handle. Scoped control-plane mappings must be refreshed.
+func (c *Client) Receive(ctx context.Context) (w.Nonce, []byte, error) {
+	for {
+		c.mu.Lock()
+		ws := c.ws
+		retry := c.retry
+		c.mu.Unlock()
+		if ws == nil {
+			delay := time.Until(retry)
+			if delay < 100*time.Millisecond {
+				delay = 100 * time.Millisecond
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return w.Nonce{}, nil, ctx.Err()
+			case <-timer.C:
+			}
+			if e := c.Connect(ctx); e != nil {
+				if ctx.Err() != nil {
+					return w.Nonce{}, nil, ctx.Err()
+				}
+				continue
+			}
+			continue
+		}
+		f, e := read(ctx, ws)
+		if e != nil {
+			c.drop(ws)
+			if ctx.Err() != nil {
+				return w.Nonce{}, nil, ctx.Err()
+			}
+			continue
+		}
+		switch f.Type {
+		case 4:
+			return f.Handle, f.Payload, nil
+		case 6:
+			var parts []wRaw
+			var delay uint64
+			if w.Decode(f.Payload, &parts) != nil || w.Decode(parts[1], &delay) != nil {
+				c.drop(ws)
+				return w.Nonce{}, nil, denied
+			}
+			c.mu.Lock()
+			c.retry = time.Now().Add(time.Duration(delay) * time.Second)
+			c.mu.Unlock()
+			c.drop(ws)
+		case 5:
+			c.drop(ws)
+			return w.Nonce{}, nil, denied
+		default:
+			c.drop(ws)
+			return w.Nonce{}, nil, denied
+		}
+	}
+}

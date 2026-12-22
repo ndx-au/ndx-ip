@@ -54,6 +54,9 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 		}
 		for _, target := range imports {
 			if !within(target, modulePath) {
+				if (within(source, modulePath+"/relay") || within(source, modulePath+"/cmd/ndx-relay")) && (target == "github.com/coder/websocket" || target == "golang.zx2c4.com/wireguard/conn") {
+					continue
+				}
 				if source == modulePath+"/overlay/transport" && within(target, "golang.zx2c4.com/wireguard") {
 					continue
 				}
@@ -214,6 +217,18 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 		graph := importGraph{modulePath + "/core/identity": {"example.com/unapproved/package"}}
 		if violations := validateBoundaries(graph, nil); len(violations) != 1 {
 			t.Fatalf("unapproved import must be rejected, got %v", violations)
+		}
+	})
+	t.Run("relay-websocket-scope", func(t *testing.T) {
+		for _, source := range []string{"overlay/transport", "core/wire", "cmd/ndxctl", "relayextra", "cmd/ndx-relayextra"} {
+			if len(validateBoundaries(importGraph{modulePath + "/" + source: {"github.com/coder/websocket"}}, nil)) != 1 {
+				t.Fatal(source)
+			}
+		}
+		for _, source := range []string{"relay", "cmd/ndx-relay"} {
+			if len(validateBoundaries(importGraph{modulePath + "/" + source: {"github.com/coder/websocket"}}, nil)) != 0 {
+				t.Fatal(source)
+			}
 		}
 	})
 	t.Run("local-replacement", func(t *testing.T) {

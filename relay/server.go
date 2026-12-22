@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package relay
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	crypto "github.com/ndx-au/ndx-ip/core/crypto"
+	w "github.com/ndx-au/ndx-ip/core/wire"
+)
+
+type ServerConfig struct {
+	Network, Pin   w.ID
+	Trust          Trust
+	MaxConnections int
+}
+type Server struct {
+	revision    uint64
+	mu          sync.Mutex
+	cfg         ServerConfig
+	sessions    map[w.Nonce]*session
+	connections int
+	closed      bool
+}
+type session struct {
+	checkedAt, revision uint64
+	ws                  *websocket.Conn
+	grant               w.Record
+	fields              w.RelayGrant
+	handle              w.Nonce
+	queue               chan w.RelayFrame
+	second              uint64
+	packets             uint32
+	draining            bool
+}
+
+func NewServer(c ServerConfig) (*Server, error) {
+	if c.Network == (w.ID{}) || c.Pin == (w.ID{}) {
+		return nil, denied
+	}
+	if c.MaxConnections <= 0 {
+		c.MaxConnections = 1024
+	}
+	return &Server{cfg: c, revision: 1, sessions: map[w.Nonce]*session{}}, nil
+}
+
+// SetTrust invalidates revoked sessions before returning. The caller must stop
+// mutating the supplied snapshot after publication.
+func (s *Server) SetTrust(t Trust) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Trust = t
+	s.revision++
+	for _, p := range s.sessions {
+		if s.valid(p, unix()) != nil {
+			delete(s.sessions, p.handle)
+			p.ws.CloseNow()
+		}
+	}
+}
+func (s *Server) valid(p *session, now uint64) error {
+	if p.draining {
+		return denied
+	}
+	if p.checkedAt == now && p.revision == s.revision && s.revision != 0 {
+		return nil
+	}
+	err := s.cfg.Trust.Check(p.grant, s.cfg.Network, s.cfg.Pin, now)
+	if err == nil {
+		p.checkedAt = now
+		p.revision = s.revision
+	}
+	return err
+}
+func (s *Server) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	for h, p := range s.sessions {
+		delete(s.sessions, h)
+		p.ws.CloseNow()
+	}
+	return nil
+}
+
+// Drain stops forwarding immediately. Clients must acquire fresh grants and
+// scoped handle mappings when reconnecting.
+func (s *Server) Drain(delay uint64) {
+	delay = max(1, min(60, delay))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.sessions {
+		p.draining = true
+		select {
+		case p.queue <- control(6, uint64(1), delay):
+		default:
+			p.ws.CloseNow()
+		}
+	}
+}
+
+// Serve accepts an injectable listener; callers own listener shutdown.
+func (s *Server) Serve(l net.Listener, cert tls.Certificate) error {
+	cfg := TLSConfig()
+	cfg.Certificates = []tls.Certificate{cert}
+	srv := &http.Server{Handler: s, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second}
+	return srv.Serve(tls.NewListener(l, cfg))
+}
+func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/v1/relay" || r.TLS == nil || hybrid(*r.TLS) != nil || strings.TrimSpace(r.Header.Get("Sec-WebSocket-Protocol")) != Subprotocol {
+		http.Error(rw, "denied", http.StatusForbidden)
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.connections >= s.cfg.MaxConnections {
+		s.mu.Unlock()
+		http.Error(rw, "unavailable", 503)
+		return
+	}
+	s.connections++
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.connections--; s.mu.Unlock() }()
+	c, e := websocket.Accept(rw, r, &websocket.AcceptOptions{Subprotocols: []string{Subprotocol}, CompressionMode: websocket.CompressionDisabled})
+	if e != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(4116)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	var challenge w.ID
+	rand.Read(challenge[:])
+	e = write(ctx, c, control(1, challenge, uint64(2048), uint64(4096)))
+	var f w.RelayFrame
+	if e == nil {
+		f, e = read(ctx, c)
+	}
+	cancel()
+	fail := func() { _ = write(r.Context(), c, control(5, uint64(7))) }
+	if e != nil || f.Type != 2 {
+		fail()
+		return
+	}
+	var raw [2]w.Record
+	// Decode into raw records through Parse to retain the typed fields.
+	var a []wRaw
+	if w.Decode(f.Payload, &a) != nil || len(a) != 2 {
+		fail()
+		return
+	}
+	for i := range a {
+		raw[i], e = w.Parse(a[i])
+		if e != nil {
+			fail()
+			return
+		}
+	}
+	g, ok := raw[0].Body.Fields.(w.RelayGrant)
+	proof, ok2 := raw[1].Body.Fields.(w.RelayProof)
+	exp, e := exporter(r.TLS)
+	if !ok || !ok2 || e != nil || raw[1].Body.Policy != 1 || raw[1].Body.Sequence != 1 || raw[1].Body.End-raw[1].Body.Start > 30 || raw[1].Body.ValidAt(unix()) != nil || proof.Challenge != challenge || proof.Grant != raw[0].Body.ID() || proof.Exporter != exp || crypto.Verify(raw[1], w.Keys{g.PoP}) != nil {
+		fail()
+		return
+	}
+	p := &session{ws: c, grant: raw[0], fields: g, queue: make(chan w.RelayFrame, 64)}
+	s.mu.Lock()
+	e = s.valid(p, unix())
+	if e == nil && !s.closed {
+		for {
+			rand.Read(p.handle[:])
+			if p.handle != (w.Nonce{}) && s.sessions[p.handle] == nil {
+				break
+			}
+		}
+		s.sessions[p.handle] = p
+	} else {
+		e = denied
+	}
+	s.mu.Unlock()
+	if e != nil {
+		fail()
+		return
+	}
+	defer func() { s.mu.Lock(); delete(s.sessions, p.handle); s.mu.Unlock() }()
+	ctx, cancel = context.WithDeadline(r.Context(), time.Unix(int64(raw[0].Body.End), 0))
+	defer cancel()
+	if write(ctx, c, control(3, p.handle, raw[0].Body.End, uint64(2048), uint64(4096))) != nil {
+		return
+	}
+	done := make(chan struct{})
+	defer func() { cancel(); c.CloseNow(); <-done }()
+	go func() {
+		defer close(done)
+		defer c.CloseNow()
+		tick := time.NewTicker(15 * time.Second)
+		defer tick.Stop()
+		validity := time.NewTicker(time.Second)
+		defer validity.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case f := <-p.queue:
+				s.mu.Lock()
+				valid := f.Type == 6
+				if f.Type == 4 {
+					sender := s.sessions[f.Handle]
+					valid = sender != nil && s.valid(sender, unix()) == nil && s.valid(p, unix()) == nil
+				}
+				s.mu.Unlock()
+				if !valid {
+					continue
+				}
+				if write(ctx, c, f) != nil || f.Type == 6 {
+					return
+				}
+			case <-validity.C:
+				s.mu.Lock()
+				valid := s.valid(p, unix()) == nil
+				s.mu.Unlock()
+				if !valid {
+					return
+				}
+			case <-tick.C:
+				ping, stop := context.WithTimeout(ctx, 5*time.Second)
+				err := c.Ping(ping)
+				stop()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+	for {
+		f, e = read(ctx, c)
+		if e != nil {
+			return
+		}
+		if f.Type != 4 {
+			fail()
+			return
+		}
+		s.forward(p, f)
+	}
+}
+func (s *Server) forward(src *session, f w.RelayFrame) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := unix()
+	if s.valid(src, now) != nil {
+		return
+	}
+	if src.second != now {
+		src.second = now
+		src.packets = 0
+	}
+	src.packets++
+	if src.packets > uint32(src.fields.Rate) {
+		return
+	}
+	dst := s.sessions[f.Handle]
+	if dst == nil || s.valid(dst, now) != nil || !slices.Contains(src.fields.Peers, dst.fields.Device) || !slices.Contains(dst.fields.Peers, src.fields.Device) {
+		return
+	}
+	f.Handle = src.handle
+	select {
+	case dst.queue <- f:
+	default:
+	}
+}
