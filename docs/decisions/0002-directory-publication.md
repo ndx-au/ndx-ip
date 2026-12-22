@@ -8,12 +8,19 @@ command leaves the application generation unchanged. A storage error stops
 the voter.
 
 The directory stores the original envelopes and signed zone checkpoints in
-bbolt. It rebuilds trust state from the archive at startup. The Raft database
-stores hard state, the full log and a local snapshot that identifies an archived
-generation and applied index. Replay after an interrupted write uses the expected
-generation to prevent duplicate publication. A voter catches up from the log.
-This design trades disk space and startup time for complete audit history.
-Log compaction and live membership changes are outside this implementation.
+bbolt. Each commit atomically updates an authenticated tip with the prior and
+current pins and a hash linking the authority proofs. Startup verifies the last
+transition and checks both archive tails. Cold views load the linked proofs on
+demand. Legacy stores replay once to build the tip. Use Store.VerifyArchive
+for a full audit. A rollback checks the archived target before using it.
+
+The Raft database keeps hard state, an applied snapshot and a separate log
+boundary with its term. The leader proposes a pruning point only when every
+static voter has matched the prefix and the leader has applied it. All voters
+retain at least 16 entries behind that point of agreement and compact in
+batches of eight or more. Disk compaction and the boundary update share a
+transaction. This allows catch-up by log replication without accepting remote
+snapshots. Plan for log growth while any voter is offline.
 
 A quorum read precedes each fresh Mode 2 publication. Each subscription gets a
 scoped checkpoint and a chain of signed differences. A gap requires a fresh

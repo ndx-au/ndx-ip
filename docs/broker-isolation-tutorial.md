@@ -18,7 +18,7 @@ Broker isolation fits three high-assurance scenarios:
 
 - Privilege-separated containers or Linux users: the application runs as UID `1001` while `ndx-netd` runs under a separate daemon UID that owns the private key file.
 - Non-Go runtimes (Python, Node.js, Rust, shell): applications make bounded service calls over HTTP on a local `AF_UNIX` socket without linking Go libraries.
-- AI agent harnesses (such as Hermes Agent calling **NDX Sentinel**): the agent calls approved read services without gaining a generic signing oracle or raw TCP dialer.
+- AI agent harnesses (such as Hermes Agent calling **NDX Sentinel**): the agent calls approved read or C2 write services without gaining a generic signing oracle or raw TCP dialer.
 
 ## Security boundary
 
@@ -28,7 +28,8 @@ Broker isolation fits three high-assurance scenarios:
 - The Unix domain socket uses mode `0600` owned by the client UID.
 - On Linux, every connection undergoes `SO_PEERCRED` verification against the configured `--uid`.
 - Every `POST` request requires a single-use `Ndx-Request-Id` nonce fetched from `GET /broker/v1/identity` within 30 seconds.
-- `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, and caps call duration at 30 seconds.
+- `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, caps C2 JSON request bodies at 256 KiB, and caps call duration at 30 seconds.
+- C1 reads allow `GET` with empty bodies only; C2 writes require `POST`, a non-read action token, a valid `OperationID` (`X-Ndx-Operation-Id`), and signed C2 capability and grant authorization.
 
 ## Step 1: Prepare directories and state file
 
@@ -125,6 +126,24 @@ func main() {
 
 Use `TargetDeviceID` instead of `Name` when you want to dial by canonical `ndi:` ID without DNS lookup.
 
+For an authorized C2 write service (such as invoking an exported **NDX Sentinel** flow), supply `Method: "POST"`, `Action`, `Consequence: 2`, `OperationID`, optional clean `Path` (1 to 8 safe segments, maximum 256 bytes), and a JSON `Body` up to 256 KiB:
+
+```go
+writeRes, err := client.Call(ctx, broker.Call{
+	Name:        "worker.ops.ndx.internal",
+	ServiceName: "flow-invoke",
+	Action:      "invoke",
+	Consequence: 2,
+	Method:      "POST",
+	Path:        "/ops/v1/invocations",
+	OperationID: "op-20261223-001",
+	ContentType: "application/json",
+	Body:        []byte(`{"name":"quote_summary","operation_id":"op-20261223-001"}`),
+})
+```
+
+A C1 read grant cannot authorize a C2 `POST` call and returns HTTP `403`.
+
 ## Step 3: Call services from Python or shell over HTTP-on-Unix
 
 Non-Go runtimes talk directly to `/broker/v1/*` over the Unix socket.
@@ -161,4 +180,4 @@ Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the 
 | `GET /broker/v1/identity` | Returns public `ndi:` ID, incarnation, generation, peer count, and a fresh `Ndx-Request-Id` header |
 | `GET /broker/v1/resolve?name=<fqdn>` | Resolves a viewer-scoped name and returns services and stale status |
 | `POST /broker/v1/verify` | Tests a `service.ServiceRef` (and optional base64 signed evidence) against the live view |
-| `POST /broker/v1/call` | Executes one authorized service read over hybrid TLS 1.3 and WireGuard |
+| `POST /broker/v1/call` | Executes one authorized C1 read or C2 write over hybrid TLS 1.3 and WireGuard |

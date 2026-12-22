@@ -130,13 +130,23 @@ func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uin
 		if nodes[src].Site != nodes[dst].Site {
 			loc = 2
 		}
-		// Mode 0 supports bounded TCP inventory reads only. Higher classes
-		// require durable or online controls outside this implementation.
-		if s.Protocol != 6 || s.Class > 1 || capability.Authorize(c.Base.Limits, dst, g.Limits.Resource, "read", 1, loc) != nil {
+		if s.Protocol != 6 || (s.Class != 1 && s.Class != 2) {
 			continue
 		}
-		ref := service.ServiceRef{Provider: dst, Name: s.Name, Action: "read", Class: 1, Protocol: s.Protocol, Port: s.Port}
 		p := nodes[route.Device]
+		allowed := false
+		for _, action := range s.Actions {
+			if capability.Authorize(g.Limits, dst, g.Limits.Resource, action, s.Class, loc) != nil || capability.Authorize(c.Base.Limits, dst, g.Limits.Resource, action, s.Class, loc) != nil {
+				continue
+			}
+			ref := service.ServiceRef{Provider: dst, Name: s.Name, Action: action, Class: s.Class, Protocol: s.Protocol, Port: s.Port}
+			t.rules[rule{src, ref}] = service.VerifiedService{Ref: ref, Peer: p.PeerIdentity, Network: t.network, Capability: route.Capability, Grant: c.Grant, Generation: t.generation, Expires: t.end}
+			allowed = true
+		}
+		if !allowed {
+			continue
+		}
+
 		t.peers[p.Device] = p
 		t.byIP[p.Address] = p.Device
 		for _, id := range []w.ID{route.Capability, c.Grant} {
@@ -146,7 +156,6 @@ func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uin
 			}
 			t.evidence[id] = sha256.Sum256(raw)
 		}
-		t.rules[rule{src, ref}] = service.VerifiedService{Ref: ref, Peer: p.PeerIdentity, Network: t.network, Capability: route.Capability, Grant: c.Grant, Generation: t.generation, Expires: t.end}
 		if !visible[g.Service] {
 			t.records[dst] = append(t.records[dst], s)
 			visible[g.Service] = true

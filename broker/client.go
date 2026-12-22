@@ -108,6 +108,9 @@ func (c *Client) Verify(ref service.ServiceRef) (v service.VerifiedService, err 
 	_, err = c.request(c.ctx, "verify", ref, &v)
 	return
 }
+
+// Call obtains a fresh IPC nonce for every attempt. Callers retrying a C2
+// operation should keep the same OperationID for upstream deduplication.
 func (c *Client) Call(ctx context.Context, op Call) (v Response, err error) {
 	_, err = c.request(ctx, "call", op, &v)
 	return

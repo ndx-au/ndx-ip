@@ -22,7 +22,11 @@ type Trust struct {
 	Denied    w.IDs
 }
 type Operator struct{ Key, Cert, Lease []byte }
-type Enrollment struct{ Genesis, Node []byte }
+type Rotation struct{ Record, Incarnation, Binding []byte }
+type Enrollment struct {
+	Genesis, Node []byte
+	Rotations     []Rotation `json:",omitempty"`
+}
 
 func (t Trust) Check(r w.Record, network, server w.ID, now uint64) error {
 	g, ok := r.Body.Fields.(w.RelayGrant)
@@ -70,6 +74,7 @@ func (t Trust) Check(r w.Record, network, server w.ID, now uint64) error {
 	if !grantAuthorized {
 		return denied
 	}
+	matched, authorized := false, false
 	for _, en := range t.Devices {
 		genesis, e := w.Parse(en.Genesis)
 		if e != nil {
@@ -78,6 +83,25 @@ func (t Trust) Check(r w.Record, network, server w.ID, now uint64) error {
 		dev, e := identity.Genesis(genesis)
 		if e != nil || w.ID(dev.ID) != g.Device {
 			continue
+		}
+		// Ambiguous provisioning must never revive an earlier key.
+		if matched {
+			return denied
+		}
+		matched = true
+		for _, step := range en.Rotations {
+			var chain [3]w.Record
+			for i, raw := range [][]byte{step.Record, step.Incarnation, step.Binding} {
+				rec, err := w.Parse(raw)
+				if err != nil || slices.Contains(t.Denied, rec.Body.ID()) {
+					return denied
+				}
+				chain[i] = rec
+			}
+			binding, ok := chain[2].Body.Fields.(w.TransportKeyBinding)
+			if !ok || binding.Network != network || chain[0].Body.Sequence != dev.Epoch+1 || dev.Rotate(chain[0], chain[1], chain[2], now, true) != nil {
+				return denied
+			}
 		}
 		node, e := w.Parse(en.Node)
 		if e != nil {
@@ -94,14 +118,17 @@ func (t Trust) Check(r w.Record, network, server w.ID, now uint64) error {
 			continue
 		}
 		n, ok := node.Body.Fields.(w.IPNodeRecord)
-		if !ok || n.Device != g.Device || n.Network != network || slices.Contains(t.Denied, node.Body.ID()) {
+		if !ok || len(en.Rotations) > 0 && n.Incarnation != dev.Live.Body.ID() || n.Device != g.Device || n.Network != network || slices.Contains(t.Denied, node.Body.ID()) {
 			continue
 		}
 		for _, k := range dev.Keys {
 			if k.Algorithm == g.PoP.Algorithm && bytes.Equal(k.Data, g.PoP.Data) {
-				return nil
+				authorized = true
 			}
 		}
+	}
+	if authorized {
+		return nil
 	}
 	return denied
 }

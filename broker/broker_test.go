@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ndx-au/ndx-ip/core/crypto"
 	"github.com/ndx-au/ndx-ip/core/identity"
 	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/enrollment"
@@ -124,7 +125,62 @@ func TestIsolatedClient(t *testing.T) {
 	}
 }
 
-func TestBroker(t *testing.T) {
+func TestBroker(t *testing.T)      { testBroker(t, false) }
+func TestBrokerWrite(t *testing.T) { testBroker(t, true) }
+
+func writeGrant(t *testing.T, n *enrollment.Network) {
+	provider := &n.Nodes[1]
+	g := &n.Grants[0]
+	sign := func(raw *[]byte, seed []byte, policy w.Policy, change func(any) any) w.ID {
+		r, err := w.Parse(*raw)
+		check(t, err)
+		r.Body.Fields = change(r.Body.Fields)
+		key, err := crypto.FromSeed(policy, seed)
+		check(t, err)
+		r, err = key.Sign(r.Body)
+		check(t, err)
+		*raw, err = r.Marshal()
+		check(t, err)
+		return r.Body.ID()
+	}
+	svc := sign(&provider.Service, provider.Seed, 1, func(x any) any {
+		s := x.(w.ServiceRecord)
+		s.Class = 2
+		s.Actions = w.Verbs{"invoke"}
+		return s
+	})
+	var limits w.Scope
+	cert := sign(&g.Cert, n.Seed, 4, func(x any) any {
+		c := x.(w.SiteAuthorityCert)
+		c.Ceiling.Actions = w.Verbs{"invoke"}
+		c.Ceiling.Consequence = 2
+		limits = c.Ceiling
+		return c
+	})
+	lease := sign(&g.Lease, n.Seed, 4, func(x any) any {
+		l := x.(w.AuthorityLease)
+		l.Cert = cert
+		l.Ceiling = limits
+		return l
+	})
+	grant := sign(&g.Grant, n.Sites[0].Seed, 1, func(x any) any {
+		r := x.(w.ServiceGrant)
+		r.Lease = lease
+		r.Service = svc
+		r.Limits = limits
+		return r
+	})
+	sign(&g.Capability, n.Sites[0].Seed, 1, func(x any) any {
+		c := x.(w.IPCapability)
+		c.Base.Lease = lease
+		c.Base.Limits = limits
+		c.Service = svc
+		c.Grant = grant
+		return c
+	})
+}
+
+func testBroker(t *testing.T, write bool) {
 	start := uint64(time.Now().Unix()) - 10
 	n, err := enrollment.Init(start)
 	check(t, err)
@@ -133,6 +189,9 @@ func TestBroker(t *testing.T) {
 	provider, err := n.Enroll("default", "provider", start)
 	check(t, err)
 	check(t, n.Grant("reader", "provider", start))
+	if write {
+		writeGrant(t, n)
+	}
 	bundle, err := n.Build(start)
 	check(t, err)
 	a, b, err := os.Pipe()
@@ -149,11 +208,24 @@ func TestBroker(t *testing.T) {
 	e := open(0, reader, provider, transport.PipeBind(a, d))
 	peer := open(1, provider, reader, transport.PipeBind(c, b))
 	ref := service.ServiceRef{Provider: w.ID(provider), Name: "inventory", Action: "read", Protocol: 6, Port: 443, Class: 1}
+	op := Call{Name: owner, ServiceName: "inventory", Action: "invoke", Consequence: 2, Method: "POST", OperationID: "job:1", Path: "/ops/v1/invocations", Body: []byte(`{"value":1}`)}
+	if write {
+		ref.Action, ref.Class = op.Action, op.Consequence
+	}
 	pl, err := peer.Listen(ref)
 	check(t, err)
 	active := make(chan struct{}, 1)
 	var count atomic.Int32
 	srv := &http.Server{Handler: http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		if write {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || r.ProtoMajor != 2 || r.TLS == nil || r.TLS.CurveID != tls.X25519MLKEM768 || r.Method != "POST" || r.URL.Path != op.Path || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-Ndx-Operation-Id") != op.OperationID {
+				t.Error("write transport or headers")
+			}
+			count.Add(1)
+			out.Write(body)
+			return
+		}
 		if r.ProtoMajor != 2 || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.TLS.CurveID != tls.X25519MLKEM768 || r.URL.Path != "/inventory" || r.Method != "GET" {
 			t.Error("transport or route")
 			return
@@ -182,6 +254,49 @@ func TestBroker(t *testing.T) {
 	client := NewClientDialer(l.dial)
 	defer client.Close()
 
+	reject := func(c Call) {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		check(t, err)
+		req := httptest.NewRequest("POST", prefix+"call", bytes.NewReader(raw))
+		req.Header.Set(nonceHeader, s.issue())
+		out := httptest.NewRecorder()
+		s.ServeHTTP(out, req)
+		if out.Code != 403 {
+			t.Fatal("unexpected status", out.Code, c.Path)
+		}
+	}
+	if write {
+		for _, change := range []func(*Call){
+			func(c *Call) { c.OperationID = "" }, func(c *Call) { c.OperationID = "a b" }, func(c *Call) { c.OperationID = strings.Repeat("a", 129) },
+			func(c *Call) { c.Method = "GET" }, func(c *Call) { c.Method = "PUT" }, func(c *Call) { c.ContentType = "text/plain" },
+			func(c *Call) { c.Body = make([]byte, 256<<10+1) }, func(c *Call) { c.Action = "read" }, func(c *Call) { c.Action = "delete" },
+			func(c *Call) { c.Consequence = 3 }, func(c *Call) { c.Consequence = 0 },
+		} {
+			bad := op
+			change(&bad)
+			reject(bad)
+		}
+		for _, path := range []string{"relative", "/", "/../x", "/./x", "/x//y", "/x?a=1", "/x#y", "/%2e", "/x/", strings.Repeat("/x", 9), "/" + strings.Repeat("a", 256)} {
+			bad := op
+			bad.Path = path
+			reject(bad)
+		}
+		if count.Load() != 0 {
+			t.Fatal("unauthorized write")
+		}
+		for _, body := range [][]byte{op.Body, bytes.Repeat([]byte(" "), 256<<10)} {
+			call := op
+			call.Body = body
+			result, err := client.Call(ctx, call)
+			check(t, err)
+			if result.Status != 200 || !bytes.Equal(result.Body, body) {
+				t.Fatal("write response")
+			}
+		}
+		return
+	}
+	reject(op)
 	t.Run("signed-evidence", func(t *testing.T) {
 		for _, raw := range [][]byte{n.Grants[0].Capability, n.Grants[0].Grant} {
 			_, err := client.VerifyEvidence(ctx, ref, raw)

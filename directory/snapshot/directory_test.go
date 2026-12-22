@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/ndx-au/ndx-ip/directory/state"
 	"github.com/ndx-au/ndx-ip/enrollment"
 	"github.com/ndx-au/ndx-ip/overlay/service"
+	bolt "go.etcd.io/bbolt"
 )
 
 func check(t *testing.T, err error) {
@@ -208,11 +210,14 @@ func eventually(t *testing.T, ok func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-func TestQuorum(t *testing.T) {
+func TestQuorum(t *testing.T)     { testQuorum(t, []uint64{1, 2, 3}) }
+func TestFiveVoters(t *testing.T) { testQuorum(t, []uint64{1, 2, 3, 4, 5}) }
+
+func testQuorum(t *testing.T, voters []uint64) {
 	f := setup(t, 2)
 	dir := t.TempDir()
 	var bus consensus.Memory
-	voters := []uint64{1, 2, 3}
+
 	nodes := map[uint64]*consensus.Node{}
 	stores := map[uint64]*state.Store{}
 	start := func(id uint64) {
@@ -242,9 +247,14 @@ func TestQuorum(t *testing.T) {
 	var leader uint64
 	eventually(t, func() bool {
 		leader = nodes[1].Leader()
-		return leader != 0 && nodes[2].Leader() == leader && nodes[3].Leader() == leader
+		for _, n := range nodes {
+			if n.Leader() != leader {
+				return false
+			}
+		}
+		return leader != 0
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	warm := f.resolver(t)
 	var c enrollment.Cursor
@@ -280,7 +290,7 @@ func TestQuorum(t *testing.T) {
 		}
 	}
 	publish(0)
-	follower := leader%3 + 1
+	follower := leader%uint64(len(voters)) + 1
 	stop(follower)
 	table, err := warm.Authorization(now())
 	check(t, err)
@@ -331,10 +341,56 @@ func TestQuorum(t *testing.T) {
 			t.Fatal("rollback revived provider or lost reader")
 		}
 	}
+	bounded := func() bool {
+		for _, n := range nodes {
+			count, err := n.WALCount()
+			check(t, err)
+			if count > 24 || n.MemoryWALCount() > 24 {
+				return false
+			}
+		}
+		return true
+	}
+	for range 28 {
+		check(t, nodes[leader].Submit(ctx, f.mutation(t)))
+	}
+	eventually(t, bounded)
+	stop(follower)
+	for range 32 {
+		check(t, nodes[leader].Submit(ctx, f.mutation(t)))
+	}
+	count, err := nodes[leader].WALCount()
+	check(t, err)
+	if count < 32 {
+		t.Fatal("missing catch-up entries", count)
+	}
+	start(follower)
+	eventually(t, func() bool { return stores[follower].Generation() == f.gen && bounded() })
+	stop(follower)
+	start(follower)
+	check(t, nodes[leader].Submit(ctx, f.mutation(t)))
+	eventually(t, func() bool { return stores[follower].Generation() == f.gen })
 	for id := range nodes {
 		if id != leader {
 			stop(id)
 		}
+	}
+	// A missing first retained entry must not be mistaken for a newer base.
+	base := filepath.Join(dir, fmt.Sprint(follower))
+	db, err := bolt.Open(base+"wal", 0600, nil)
+	check(t, err)
+	check(t, db.Update(func(tx *bolt.Tx) error {
+		c := tx.Bucket([]byte("log")).Cursor()
+		c.First()
+		return c.Delete()
+	}))
+	check(t, db.Close())
+	st, err := state.Open(base+"state", f.pin, f.key)
+	check(t, err)
+	defer st.Close()
+	if bad, err := consensus.Start(base+"wal", follower, voters, st, bus.Link(follower)); err == nil {
+		bad.Close()
+		t.Fatal("accepted WAL gap")
 	}
 	short, done := context.WithTimeout(ctx, 600*time.Millisecond)
 	defer done()
@@ -448,5 +504,82 @@ func TestScopedHandleAndHint(t *testing.T) {
 	view := records[p.Last].Body.Fields.(w.PeerView)
 	if !slices.Equal(view.Handles, w.Handles{mapping(f.provider).Handle}) || !slices.Contains(view.Objects, hint.Body.ID()) {
 		t.Fatal("unscoped handle or missing hint")
+	}
+}
+
+func TestArchiveRestart(t *testing.T) {
+	f := setup(t, 1)
+	path := filepath.Join(t.TempDir(), "zone")
+	open := func() *state.Store {
+		t.Helper()
+		s, err := state.Open(path, f.pin, f.key)
+		check(t, err)
+		return s
+	}
+	edit := func(fn func(*bolt.Tx) error) {
+		db, err := bolt.Open(path, 0600, nil)
+		check(t, err)
+		check(t, db.Update(fn))
+		check(t, db.Close())
+	}
+	s := open()
+	for range 5 {
+		check(t, s.Commit(f.mutation(t)))
+	}
+	at := now()
+	before, _, _, err := s.View(f.reader, 1, at, enrollment.Cursor{})
+	check(t, err)
+	check(t, s.Close())
+	for _, legacy := range []bool{true, false} {
+		if legacy {
+			edit(func(tx *bolt.Tx) error { return tx.DeleteBucket([]byte("tip")) })
+		}
+		s = open()
+		check(t, s.VerifyArchive())
+		after, _, _, err := s.View(f.reader, 1, at, enrollment.Cursor{})
+		check(t, err)
+		if !reflect.DeepEqual(before, after) {
+			t.Fatal("restart changed view")
+		}
+		check(t, s.Close())
+	}
+	s = open()
+	m := f.mutation(t)
+	m.Rollback = 1
+	check(t, s.Commit(m))
+	if s.Generation() != 6 {
+		t.Fatal("rollback regressed generation")
+	}
+	check(t, s.Close())
+	for _, name := range []string{"tip", "archive", "checkpoints"} {
+		var k, v []byte
+		edit(func(tx *bolt.Tx) error {
+			b := tx.Bucket([]byte(name))
+			key, value := b.Cursor().Last()
+			k, v = slices.Clone(key), slices.Clone(value)
+			damaged := slices.Clone(v)
+			damaged[len(v)/2] ^= 1
+			return b.Put(k, damaged)
+		})
+		if bad, err := state.Open(path, f.pin, f.key); err == nil {
+			bad.Close()
+			t.Fatal("accepted corrupt", name)
+		}
+		edit(func(tx *bolt.Tx) error { return tx.Bucket([]byte(name)).Put(k, v) })
+	}
+	s = open()
+	check(t, s.VerifyArchive())
+	check(t, s.Close())
+	edit(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("archive"))
+		cursor := b.Cursor()
+		cursor.First()
+		k, _ := cursor.Next()
+		return b.Put(k, []byte("bad"))
+	})
+	s = open()
+	defer s.Close()
+	if s.VerifyArchive() == nil {
+		t.Fatal("missed historical damage")
 	}
 }

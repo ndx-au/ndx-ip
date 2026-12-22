@@ -336,8 +336,11 @@ func (e *evidence) verifyObjects(now uint64) error {
 		if rec[nodes[a]].Body.Fields.(w.IPNodeRecord).Subnet != p.Operator.Subnet {
 			locality = 2
 		}
-		if err := capability.Authorize(c.Base.Limits, b, g.Limits.Resource, "read", 1, locality); err != nil {
-			return err
+		svc := rec[g.Service].Body.Fields.(w.ServiceRecord)
+		for _, action := range c.Base.Limits.Actions {
+			if err := capability.Authorize(c.Base.Limits, b, g.Limits.Resource, action, svc.Class, locality); err != nil {
+				return err
+			}
 		}
 
 		for _, v := range extra {

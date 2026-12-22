@@ -92,8 +92,9 @@ Use this JSON body for an inventory call.
 To use a device ID, replace `name` with `target_device_id`.
 A stale discovery result cannot authorize a call.
 The broker compares evidence with the exact signed grant or capability in the current view.
-Each approved read uses HTTP/2 over hybrid TLS 1.3 and WireGuard.
-The broker selects the port and sends `GET /<service_name>`.
-It rejects redirects as dial targets and never follows them.
+Each approved call uses HTTP/2 over hybrid TLS 1.3 and WireGuard.
+C1 reads send `GET /<service_name>` or a validated clean path with an empty body.
+C2 writes require `POST`, a non-read action, `operation_id` (`X-Ndx-Operation-Id`), an optional JSON body up to 256 KiB, and signed C2 authorization.
+The broker rejects redirects as dial targets and never follows them.
 It limits each response body to 1 MiB and each call to 30 seconds.
 Policy failures return HTTP 403.

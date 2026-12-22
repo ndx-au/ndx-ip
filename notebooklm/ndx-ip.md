@@ -6,7 +6,7 @@ tags: [ndx-ip, documentation, notebooklm, post-quantum, wireguard]
 status: stable
 generated:
   by: "process:bundle_docs"
-  at: "2026-12-22T21:34:25Z"
+  at: "2026-12-22T22:35:27Z"
 sources:
   - id: index
     resource: ../docs/index.md
@@ -574,8 +574,11 @@ The relay stores routing handles in memory only and writes zero packets to disk.
 
 <!-- ndx-ste-mode: description -->
 
-`trust.json` holds public `relay.Trust` records only: the pinned authority root, operator keys, certificates, kind-39 leases, device genesis records, node records, and denied IDs.
+`trust.json` holds public `relay.Trust` records only: the pinned authority root, operator keys, certificates, kind-39 leases, device genesis records, ordered key rotations, node records, and denied IDs.
 Never place private device keys in `trust.json`.
+
+When a device rotates its identity key, include the ordered `Rotations` slice (`Record`, `Incarnation`, and `Binding`) inside its `relay.Enrollment` entry.
+`Trust.Check` verifies the full rotation chain, binds the `IPNodeRecord` incarnation to the latest rotation, and rejects superseded pre-rotation keys.
 
 ### Step 2: Connect a Go client and wrap with HybridBind
 
@@ -768,6 +771,9 @@ Every HTTP/2 connection to `ndx-ipd` requires mutual TLS 1.3 with `X25519MLKEM76
 
 Each Mode 2 voter runs a quorum read barrier before serving fresh views.
 Keep the bbolt archive database and Raft log database together in the voter's data directory.
+When all voters match an applied prefix, the leader coordinates safe Raft WAL compaction while retaining at least 16 entries for replication.
+Offline voters still catch up from the retained log without unauthenticated remote snapshots.
+Each commit updates an authenticated tip record so `Store.Open` verifies the last transition in constant time, and `Store.VerifyArchive` runs a full genesis-to-tip audit on demand.
 
 ### Step 4: Stream live ZoneDelta updates into an overlay
 
@@ -846,7 +852,7 @@ Broker isolation fits three high-assurance scenarios:
 
 - Privilege-separated containers or Linux users: the application runs as UID `1001` while `ndx-netd` runs under a separate daemon UID that owns the private key file.
 - Non-Go runtimes (Python, Node.js, Rust, shell): applications make bounded service calls over HTTP on a local `AF_UNIX` socket without linking Go libraries.
-- AI agent harnesses (such as Hermes Agent calling **NDX Sentinel**): the agent calls approved read services without gaining a generic signing oracle or raw TCP dialer.
+- AI agent harnesses (such as Hermes Agent calling **NDX Sentinel**): the agent calls approved read or C2 write services without gaining a generic signing oracle or raw TCP dialer.
 
 ### Security boundary
 
@@ -856,7 +862,8 @@ Broker isolation fits three high-assurance scenarios:
 - The Unix domain socket uses mode `0600` owned by the client UID.
 - On Linux, every connection undergoes `SO_PEERCRED` verification against the configured `--uid`.
 - Every `POST` request requires a single-use `Ndx-Request-Id` nonce fetched from `GET /broker/v1/identity` within 30 seconds.
-- `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, and caps call duration at 30 seconds.
+- `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, caps C2 JSON request bodies at 256 KiB, and caps call duration at 30 seconds.
+- C1 reads allow `GET` with empty bodies only; C2 writes require `POST`, a non-read action token, a valid `OperationID` (`X-Ndx-Operation-Id`), and signed C2 capability and grant authorization.
 
 ### Step 1: Prepare directories and state file
 
@@ -953,6 +960,24 @@ func main() {
 
 Use `TargetDeviceID` instead of `Name` when you want to dial by canonical `ndi:` ID without DNS lookup.
 
+For an authorized C2 write service (such as invoking an exported **NDX Sentinel** flow), supply `Method: "POST"`, `Action`, `Consequence: 2`, `OperationID`, optional clean `Path` (1 to 8 safe segments, maximum 256 bytes), and a JSON `Body` up to 256 KiB:
+
+```go
+writeRes, err := client.Call(ctx, broker.Call{
+	Name:        "worker.ops.ndx.internal",
+	ServiceName: "flow-invoke",
+	Action:      "invoke",
+	Consequence: 2,
+	Method:      "POST",
+	Path:        "/ops/v1/invocations",
+	OperationID: "op-20261223-001",
+	ContentType: "application/json",
+	Body:        []byte(`{"name":"quote_summary","operation_id":"op-20261223-001"}`),
+})
+```
+
+A C1 read grant cannot authorize a C2 `POST` call and returns HTTP `403`.
+
 ### Step 3: Call services from Python or shell over HTTP-on-Unix
 
 Non-Go runtimes talk directly to `/broker/v1/*` over the Unix socket.
@@ -989,7 +1014,7 @@ Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the 
 | `GET /broker/v1/identity` | Returns public `ndi:` ID, incarnation, generation, peer count, and a fresh `Ndx-Request-Id` header |
 | `GET /broker/v1/resolve?name=<fqdn>` | Resolves a viewer-scoped name and returns services and stale status |
 | `POST /broker/v1/verify` | Tests a `service.ServiceRef` (and optional base64 signed evidence) against the live view |
-| `POST /broker/v1/call` | Executes one authorized service read over hybrid TLS 1.3 and WireGuard |
+| `POST /broker/v1/call` | Executes one authorized C1 read or C2 write over hybrid TLS 1.3 and WireGuard |
 
 # Security and recovery playbook
 
@@ -1283,12 +1308,19 @@ command leaves the application generation unchanged. A storage error stops
 the voter.
 
 The directory stores the original envelopes and signed zone checkpoints in
-bbolt. It rebuilds trust state from the archive at startup. The Raft database
-stores hard state, the full log and a local snapshot that identifies an archived
-generation and applied index. Replay after an interrupted write uses the expected
-generation to prevent duplicate publication. A voter catches up from the log.
-This design trades disk space and startup time for complete audit history.
-Log compaction and live membership changes are outside this implementation.
+bbolt. Each commit atomically updates an authenticated tip with the prior and
+current pins and a hash linking the authority proofs. Startup verifies the last
+transition and checks both archive tails. Cold views load the linked proofs on
+demand. Legacy stores replay once to build the tip. Use Store.VerifyArchive
+for a full audit. A rollback checks the archived target before using it.
+
+The Raft database keeps hard state, an applied snapshot and a separate log
+boundary with its term. The leader proposes a pruning point only when every
+static voter has matched the prefix and the leader has applied it. All voters
+retain at least 16 entries behind that point of agreement and compact in
+batches of eight or more. Disk compaction and the boundary update share a
+transaction. This allows catch-up by log replication without accepting remote
+snapshots. Plan for log growth while any voter is offline.
 
 A quorum read precedes each fresh Mode 2 publication. Each subscription gets a
 scoped checkpoint and a chain of signed differences. A gap requires a fresh

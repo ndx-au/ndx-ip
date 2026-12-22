@@ -98,6 +98,9 @@ Every HTTP/2 connection to `ndx-ipd` requires mutual TLS 1.3 with `X25519MLKEM76
 
 Each Mode 2 voter runs a quorum read barrier before serving fresh views.
 Keep the bbolt archive database and Raft log database together in the voter's data directory.
+When all voters match an applied prefix, the leader coordinates safe Raft WAL compaction while retaining at least 16 entries for replication.
+Offline voters still catch up from the retained log without unauthenticated remote snapshots.
+Each commit updates an authenticated tip record so `Store.Open` verifies the last transition in constant time, and `Store.VerifyArchive` runs a full genesis-to-tip audit on demand.
 
 ## Step 4: Stream live ZoneDelta updates into an overlay
 

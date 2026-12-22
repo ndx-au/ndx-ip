@@ -125,7 +125,7 @@ func setup(t *testing.T, tcp bool) *fixture {
 	lease := sign(t, root, 6, now, n.End, w.AuthorityLease{Cert: cert.Body.ID(), Rights: w.Rights{33, 39}, Ceiling: cf.Ceiling})
 	f.trust = Trust{Pin: n.Pin.Authority, Root: n.Root, Operators: []Operator{{Key: n.Sites[0].Operator, Cert: n.Sites[0].Cert, Lease: encoded(t, lease)}}}
 	for i, node := range n.Nodes {
-		f.trust.Devices = append(f.trust.Devices, Enrollment{node.Genesis, node.Node})
+		f.trust.Devices = append(f.trust.Devices, Enrollment{Genesis: node.Genesis, Node: node.Node})
 		peers := w.IDs{f.ids[1-i%2]}
 		if i == 2 {
 			peers = w.IDs{f.ids[0]}
@@ -712,4 +712,62 @@ func TestRelaySeparateEnrollmentLease(t *testing.T) {
 	lease := sign(t, root, 6, cert.Body.Start, f.n.End, w.AuthorityLease{Cert: cert.Body.ID(), Rights: w.Rights{39}, Ceiling: cf.Ceiling})
 	f.trust.Operators = []Operator{{Key: f.n.Sites[0].Operator, Cert: f.n.Sites[0].Cert, Lease: f.n.Sites[0].Lease}, {Key: f.n.Sites[0].Operator, Cert: f.n.Sites[0].Cert, Lease: encoded(t, lease)}}
 	must(t, f.trust.Check(f.grants[0], f.n.Pin.Network, f.pin, unix()))
+}
+
+func TestRotatedRelay(t *testing.T) {
+	f := setup(t, false)
+	now := unix()
+	op, err := crypto.FromSeed(1, f.n.Sites[0].Seed)
+	must(t, err)
+	node := f.n.Nodes[0]
+	original := f.grants[0]
+	en := f.trust.Devices[0]
+	parse := func(raw []byte) w.Record { r, err := w.Parse(raw); must(t, err); return r }
+	n := parse(en.Node).Body.Fields.(w.IPNodeRecord)
+	binding := parse(node.Binding).Body.Fields.(w.TransportKeyBinding)
+	prev := f.ids[0]
+	for seq := uint64(1); seq <= 2; seq++ {
+		key, err := crypto.GenerateEd25519()
+		must(t, err)
+		rot, err := f.keys[0].Sign(w.Body{Kind: 2, Suite: 1, Sequence: seq, Start: now - 1, End: f.n.End, Fields: w.KeyRotation{Device: f.ids[0], Epoch: w.Positive(seq), Previous: prev, Replacement: key.Public()}})
+		must(t, err)
+		binding.Instance = w.Nonce{byte(seq)}
+		b := sign(t, key, 34, now-1, f.n.End, binding)
+		inc, err := key.Sign(w.Body{Kind: 3, Suite: 1, Sequence: seq + 1, Start: now - 1, End: f.n.End, Fields: w.DeviceIncarnation{Device: f.ids[0], Instance: binding.Instance, Epoch: seq, Binding: b.Body.ID()}})
+		must(t, err)
+		en.Rotations = append(en.Rotations, Rotation{encoded(t, rot), encoded(t, inc), encoded(t, b)})
+		n.Incarnation = inc.Body.ID()
+		prev = rot.Body.ID()
+		f.keys[0] = key
+	}
+	en.Node = encoded(t, sign(t, op, 33, now-1, f.n.End, n))
+	f.trust.Devices = []Enrollment{en}
+	grant := original.Body.Fields.(w.RelayGrant)
+	grant.PoP = f.keys[0].Public()[0]
+	f.grants[0] = sign(t, op, 39, now-1, now+59, grant)
+	verify := func(tr Trust, r w.Record) error { return tr.Check(r, f.n.Pin.Network, f.pin, now) }
+	must(t, verify(f.trust, f.grants[0]))
+	if verify(f.trust, original) != denied {
+		t.Fatal("retired key accepted")
+	}
+	for _, raw := range [][]byte{en.Rotations[0].Record, en.Rotations[0].Binding, en.Rotations[0].Incarnation} {
+		tr := f.trust
+		tr.Denied = w.IDs{parse(raw).Body.ID()}
+		if verify(tr, f.grants[0]) != denied {
+			t.Fatal("denied chain accepted")
+		}
+	}
+	for _, bad := range []Enrollment{
+		{Genesis: en.Genesis, Node: node.Node, Rotations: en.Rotations},
+		{Genesis: en.Genesis, Node: en.Node, Rotations: []Rotation{en.Rotations[1], en.Rotations[0]}},
+		{Genesis: en.Genesis, Node: en.Node, Rotations: append(en.Rotations, en.Rotations[1])},
+	} {
+		tr := f.trust
+		tr.Devices = []Enrollment{bad}
+		if verify(tr, f.grants[0]) != denied {
+			t.Fatal("invalid rotation accepted")
+		}
+	}
+	f.srv.SetTrust(f.trust)
+	f.client(t, 0)
 }

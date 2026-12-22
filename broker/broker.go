@@ -4,6 +4,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +51,11 @@ type Call struct {
 	ServiceName    w.Token `json:"service_name"`
 	Action         w.Token `json:"action"`
 	Consequence    w.Class `json:"consequence"`
+	Method         string  `json:"method,omitempty"`
+	Path           string  `json:"path,omitempty"`
+	OperationID    string  `json:"operation_id,omitempty"`
+	ContentType    string  `json:"content_type,omitempty"`
+	Body           []byte  `json:"body,omitempty"`
 }
 type verification struct {
 	service.ServiceRef
@@ -192,6 +199,8 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 		limit := int64(8192)
 		if r.URL.Path == prefix+"verify" {
 			limit += 2 * w.MaxWire
+		} else {
+			limit += 512 << 10
 		}
 		d := json.NewDecoder(http.MaxBytesReader(out, r.Body, limit))
 		d.DisallowUnknownFields()
@@ -213,7 +222,7 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 		if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 			return nil, denied
 		}
-		if (c.Name == "") == (c.TargetDeviceID == "") || c.Action != "read" || !segment.MatchString(string(c.ServiceName)) {
+		if (c.Name == "") == (c.TargetDeviceID == "") || !c.valid() {
 			return nil, denied
 		}
 		view := s.engine.Snapshot()
@@ -245,7 +254,7 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 				if err != nil {
 					return nil, err
 				}
-				return s.call(r.Context(), decision)
+				return s.call(r.Context(), decision, c)
 			}
 		}
 	}
@@ -254,7 +263,33 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 
 var segment = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*$`)
 
-func (s *Server) call(ctx context.Context, decision service.VerifiedService) (Response, error) {
+var operationID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var actionToken = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func (c Call) valid() bool {
+	if !segment.MatchString(string(c.ServiceName)) {
+		return false
+	}
+	if c.Path != "" {
+		if len(c.Path) > 256 || c.Path[0] != '/' || strings.Count(c.Path, "/") > 8 {
+			return false
+		}
+		for part := range strings.SplitSeq(c.Path[1:], "/") {
+			if !segment.MatchString(part) {
+				return false
+			}
+		}
+	}
+	switch c.Consequence {
+	case 1:
+		return c.Action == "read" && (c.Method == "" || c.Method == "GET") && len(c.Body) == 0 && c.OperationID == "" && c.ContentType == ""
+	case 2:
+		return c.Method == "POST" && c.Action != "read" && actionToken.MatchString(string(c.Action)) && operationID.MatchString(c.OperationID) && len(c.Body) <= 256<<10 && (c.ContentType == "" || c.ContentType == "application/json")
+	}
+	return false
+}
+
+func (s *Server) call(ctx context.Context, decision service.VerifiedService, c Call) (Response, error) {
 	ref := decision.Ref
 	var zero Response
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -270,16 +305,25 @@ func (s *Server) call(ctx context.Context, decision service.VerifiedService) (Re
 			return conn, err
 		}}
 	defer tr.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://overlay.ndx.internal/"+string(ref.Name), nil)
+	if c.Path == "" {
+		c.Path = "/" + string(ref.Name)
+	}
+	req, err := http.NewRequestWithContext(ctx, c.Method, "https://overlay.ndx.internal"+c.Path, bytes.NewReader(c.Body))
 	if err != nil {
 		return zero, denied
+	}
+	if c.Consequence == 2 {
+		req.Header.Set("X-Ndx-Operation-Id", c.OperationID)
+		if len(c.Body) > 0 || c.ContentType != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		return zero, err
 	}
 	defer resp.Body.Close()
-	if resp.ProtoMajor != 2 || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
+	if resp.StatusCode/100 == 3 || resp.ProtoMajor != 2 || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
 		return zero, denied
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))

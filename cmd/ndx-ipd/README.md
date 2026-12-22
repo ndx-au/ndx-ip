@@ -53,7 +53,9 @@ ID, certificate, listen address and data directory on each voter.
 Use the same three or five voters, network pins, initial records and directory
 signer on every member. Each voter certificate must support both client and
 server authentication and match its advertised host. Keep both database files
-together. The voter set is fixed. The archive and Raft log grow with each write.
+together. The voter set is fixed. The Raft log compacts once all voters match
+an applied prefix, and each commit updates an authenticated tip for fast
+restarts while keeping the immutable archive.
 
 ## Use the HTTP/2 API
 

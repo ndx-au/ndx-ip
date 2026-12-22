@@ -3,6 +3,7 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -65,7 +66,7 @@ func put(b *bolt.Bucket, k []byte, v proto.Message) error {
 	return b.Put(k, raw)
 }
 
-// Retain the complete WAL for catch-up. The local snapshot references the
+// Start retains every entry needed for catch-up. The local snapshot references the
 // immutable state archive by generation. No unauthenticated snapshot install
 // or runtime membership change is supported.
 func Start(path string, id uint64, voters []uint64, s *state.Store, t Transport) (*Node, error) {
@@ -97,14 +98,11 @@ func (n *Node) restore(tx *bolt.Tx) error {
 	if err != nil {
 		return err
 	}
-	cs := &pb.ConfState{Voters: n.voters}
+	cs := pb.EnsureConfState(&pb.ConfState{Voters: n.voters})
 	base := &pb.Snapshot{Metadata: &pb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cs}, Data: number(0)}
-	if err = n.mem.ApplySnapshot(base); err != nil {
-		return err
-	}
 	h := &pb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)}
 	if b.Get([]byte("id")) == nil {
-		if n.store.Generation() != 0 {
+		if k, _ := log.Cursor().First(); k != nil || b.Get([]byte("snapshot")) != nil || n.store.Generation() != 0 {
 			return broken
 		}
 		if err = b.Put([]byte("id"), number(n.id)); err != nil {
@@ -122,20 +120,51 @@ func (n *Node) restore(tx *bolt.Tx) error {
 		return broken
 	}
 	n.applied = snap.Metadata.GetIndex()
-	last := uint64(1)
-	err = log.ForEach(func(_, v []byte) error {
-		e := new(pb.Entry)
-		if proto.Unmarshal(v, e) != nil || e.GetIndex() != last+1 {
+	// The applied snapshot can be ahead of the retained log boundary.
+	// Legacy databases have the original bootstrap boundary at (1,1).
+	if raw := b.Get([]byte("base")); raw != nil {
+		if proto.Unmarshal(raw, base) != nil || !proto.Equal(cs, pb.EnsureConfState(base.GetMetadata().GetConfState())) {
 			return broken
 		}
-		last++
+	}
+	last, term := base.GetMetadata().GetIndex(), base.GetMetadata().GetTerm()
+	if last == 0 || term == 0 || last > n.applied || n.applied > h.GetCommit() || term > h.GetTerm() {
+		return broken
+	}
+	if err = n.mem.ApplySnapshot(base); err != nil {
+		return err
+	}
+	err = log.ForEach(func(k, v []byte) error {
+		e := new(pb.Entry)
+		if proto.Unmarshal(v, e) != nil || e.GetType() != pb.EntryNormal || e.GetIndex() != last+1 || !bytes.Equal(k, number(e.GetIndex())) || e.GetTerm() < term || e.GetTerm() > h.GetTerm() {
+			return broken
+		}
+		last, term = e.GetIndex(), e.GetTerm()
 		return n.mem.Append([]*pb.Entry{e})
 	})
 	if err != nil {
 		return err
 	}
-	if n.applied > h.GetCommit() || h.GetCommit() > last {
+	appliedTerm, err := n.mem.Term(n.applied)
+	if err != nil || appliedTerm != snap.Metadata.GetTerm() || h.GetCommit() > last {
 		return broken
+	}
+	if n.applied > base.Metadata.GetIndex() {
+		if _, err = n.mem.CreateSnapshot(n.applied, cs, snap.Data); err != nil {
+			return err
+		}
+	}
+	// A crash can leave exactly one committed mutation ahead of its snapshot.
+	gen := binary.BigEndian.Uint64(snap.Data)
+	if n.store.Generation() != gen {
+		if n.store.Generation() != gen+1 || h.GetCommit() <= n.applied {
+			return broken
+		}
+		es, err := n.mem.Entries(n.applied+1, n.applied+2, ^uint64(0))
+		var cmd command
+		if err != nil || len(es) != 1 || json.Unmarshal(es[0].Data, &cmd) != nil || cmd.Mutation.Expected != gen || cmd.Floor != 0 {
+			return broken
+		}
 	}
 	return n.mem.SetHardState(h)
 }
@@ -168,7 +197,84 @@ func (n *Node) persist(rd raft.Ready) error {
 	})
 }
 
+const compactTail = 16
+const compactBatch = 8
+
+// Only the leader knows the durable match of every static voter. Replicate
+// its safe floor in batches so followers can also prune without guessing.
+func (n *Node) proposeFloor() {
+	status := n.r.Status()
+	if status.Lead != n.id {
+		return
+	}
+	floor := n.applied
+	for _, id := range n.voters {
+		floor = min(floor, status.Progress[id].Match)
+	}
+	first, _ := n.mem.FirstIndex()
+	if floor < first-1+compactTail+compactBatch {
+		return
+	}
+	raw, _ := json.Marshal(command{Floor: floor - compactTail})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_ = n.r.Propose(ctx, raw)
+}
+
+func (n *Node) snapshot(snap *pb.Snapshot, floor uint64) error {
+	first, _ := n.mem.FirstIndex()
+	if floor < first {
+		floor = 0
+	}
+	var base *pb.Snapshot
+	if floor != 0 {
+		if floor >= n.applied || n.applied-floor <= compactTail {
+			return broken
+		}
+		term, err := n.mem.Term(floor)
+		if err != nil {
+			return err
+		}
+		base = &pb.Snapshot{Metadata: &pb.SnapshotMetadata{Index: &floor, Term: &term, ConfState: snap.Metadata.ConfState}}
+	}
+	err := n.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(meta)
+		if err := put(b, []byte("snapshot"), snap); err != nil || base == nil {
+			return err
+		}
+		if err := put(b, []byte("base"), base); err != nil {
+			return err
+		}
+		c := tx.Bucket(wal).Cursor()
+		for k, _ := c.First(); k != nil && binary.BigEndian.Uint64(k) <= floor; k, _ = c.First() {
+			if err := c.Delete(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil || base == nil {
+		return err
+	}
+	return n.mem.Compact(floor)
+}
+
+// WALCount reports the number of durable entries after the retained boundary.
+func (n *Node) WALCount() (int, error) {
+	var count int
+	err := n.db.View(func(tx *bolt.Tx) error { count = tx.Bucket(wal).Stats().KeyN; return nil })
+	return count, err
+}
+
+// MemoryWALCount reports retained entries, excluding the boundary term.
+func (n *Node) MemoryWALCount() uint64 {
+	first, _ := n.mem.FirstIndex()
+	last, _ := n.mem.LastIndex()
+	return last - first + 1
+}
+
 type command struct {
+	Floor    uint64 `json:",omitempty"`
 	ID       string
 	Mutation state.Mutation
 }
@@ -198,7 +304,10 @@ func (n *Node) ready(rd raft.Ready) error {
 		}
 		var cmd command
 		var rejected error
-		if len(e.Data) > 0 && json.Unmarshal(e.Data, &cmd) == nil {
+		if len(e.Data) > 0 && json.Unmarshal(e.Data, &cmd) != nil {
+			return broken
+		}
+		if len(e.Data) > 0 && cmd.Floor == 0 {
 			var err error
 			rejected, err = n.store.Apply(cmd.Mutation)
 			if err != nil {
@@ -210,7 +319,7 @@ func (n *Node) ready(rd raft.Ready) error {
 		if err != nil {
 			return err
 		}
-		if err = n.db.Update(func(tx *bolt.Tx) error { return put(tx.Bucket(meta), []byte("snapshot"), snap) }); err != nil {
+		if err = n.snapshot(snap, cmd.Floor); err != nil {
 			return err
 		}
 		n.finish(cmd.ID, rejected)
@@ -233,6 +342,7 @@ func (n *Node) run() {
 			return
 		case <-tick.C:
 			n.r.Tick()
+			n.proposeFloor()
 		case rd := <-n.r.Ready():
 			if n.err = n.ready(rd); n.err != nil {
 				return
@@ -272,7 +382,7 @@ func (n *Node) wait(ctx context.Context, send func(string) error) error {
 }
 func (n *Node) Submit(ctx context.Context, m state.Mutation) error {
 	return n.wait(ctx, func(id string) error {
-		raw, err := json.Marshal(command{id, m})
+		raw, err := json.Marshal(command{ID: id, Mutation: m})
 		if err != nil {
 			return err
 		}

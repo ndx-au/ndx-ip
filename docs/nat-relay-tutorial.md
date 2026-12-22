@@ -50,8 +50,11 @@ The relay stores routing handles in memory only and writes zero packets to disk.
 
 <!-- ndx-ste-mode: description -->
 
-`trust.json` holds public `relay.Trust` records only: the pinned authority root, operator keys, certificates, kind-39 leases, device genesis records, node records, and denied IDs.
+`trust.json` holds public `relay.Trust` records only: the pinned authority root, operator keys, certificates, kind-39 leases, device genesis records, ordered key rotations, node records, and denied IDs.
 Never place private device keys in `trust.json`.
+
+When a device rotates its identity key, include the ordered `Rotations` slice (`Record`, `Incarnation`, and `Binding`) inside its `relay.Enrollment` entry.
+`Trust.Check` verifies the full rotation chain, binds the `IPNodeRecord` incarnation to the latest rotation, and rejects superseded pre-rotation keys.
 
 ## Step 2: Connect a Go client and wrap with HybridBind
 

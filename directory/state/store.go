@@ -4,9 +4,13 @@ package state
 
 import (
 	"bytes"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -29,7 +33,8 @@ type Store struct {
 	key      crypto.KeyPair
 	pin      enrollment.Pin
 	zone     *enrollment.Zone
-	history  [][]byte
+	head     [32]byte
+	sealKey  []byte
 	mappings []enrollment.Mapping
 	changed  chan struct{}
 }
@@ -39,42 +44,37 @@ var invalid = w.Fail(w.TRUST, "directory mutation")
 
 func index(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
 
-// Open binds one file to one provisioned network. Replay checks the archived
-// signatures at commit time. Publication always checks current validity again.
+// Open verifies the last transition at commit time, replaying legacy archives
+// once. Publication always checks current validity again.
 func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollment.Mapping) (*Store, error) {
 	if w.Digest("KEYS", key.Public()) != p.Directory || p.OnlineMode < 1 || p.OnlineMode > 2 {
 		return nil, invalid
+	}
+	anchor, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	sealKey, err := hkdf.Key(sha256.New, key.Seed(), anchor, "ndx-ip/directory/tip/v1", sha256.Size)
+	if err != nil {
+		return nil, err
 	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{mappings: slices.Clone(mappings), db: db, key: key, pin: p, changed: make(chan struct{})}
+	s := &Store{sealKey: sealKey, mappings: slices.Clone(mappings), db: db, key: key, pin: p, changed: make(chan struct{})}
 	err = db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(archive)
 		if err != nil {
 			return err
 		}
-		return b.ForEach(func(k, v []byte) error {
-			var m Mutation
-			if json.Unmarshal(v, &m) != nil {
-				return invalid
-			}
-			z, cp, err := s.validate(b, m)
-			if err != nil {
-				return err
-			}
-			if tx.Bucket([]byte("checkpoints")) == nil || !bytes.Equal(k, index(z.Pin.Generation)) || !bytes.Equal(tx.Bucket([]byte("checkpoints")).Get(k), cp) {
-				return invalid
-			}
-			proof, err := z.Authority()
-			if err != nil {
-				return err
-			}
-			s.history = append(s.history, proof)
-			s.zone = z
+		if tx.Bucket(tip) != nil {
+			return s.loadTip(tx)
+		}
+		if k, _ := b.Cursor().Last(); k == nil && tx.Bucket(checkpoints) == nil {
 			return nil
-		})
+		}
+		return s.replay(tx, true)
 	})
 	if err != nil {
 		db.Close()
@@ -82,6 +82,190 @@ func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollm
 	}
 	return s, nil
 }
+
+var (
+	tip         = []byte("tip")
+	checkpoints = []byte("checkpoints")
+	history     = []byte("history")
+)
+
+// Keep the prior high-water marks so VerifyZone can check the last transition.
+// The authenticated history head lets cold views load the proof chain lazily.
+type resume struct {
+	Prior, Pin enrollment.Pin
+	Head       [32]byte
+}
+
+func (s *Store) prior() enrollment.Pin {
+	if s.zone != nil {
+		return s.zone.Pin
+	}
+	return s.pin
+}
+
+func (s *Store) seal(data, raw, cp []byte) []byte {
+	mac := hmac.New(sha256.New, s.sealKey)
+	for _, part := range [][]byte{data, raw, cp} {
+		mac.Write(index(uint64(len(part))))
+		mac.Write(part)
+	}
+	return mac.Sum(nil)
+}
+
+// Each history row binds the previous head, exact archived bytes and proof.
+// The per-generation MAC also permits checking a rollback target directly.
+const proofOffset = 2 * sha256.Size
+
+func (s *Store) historyRow(gen uint64, raw, cp, proof []byte) []byte {
+	row := make([]byte, 0, proofOffset+len(proof))
+	row = append(row, s.head[:]...)
+	row = append(row, s.seal(index(gen), raw, cp)...)
+	return append(row, proof...)
+}
+
+func (s *Store) saveTip(tx *bolt.Tx, z *enrollment.Zone, raw, cp []byte) ([32]byte, error) {
+	var head [32]byte
+	b, err := tx.CreateBucketIfNotExists(tip)
+	if err != nil {
+		return head, err
+	}
+	proofs, err := b.CreateBucketIfNotExists(history)
+	if err != nil {
+		return head, err
+	}
+	proof, err := z.Authority()
+	if err != nil {
+		return head, err
+	}
+	entry := s.historyRow(z.Pin.Generation, raw, cp, proof)
+	head = sha256.Sum256(entry)
+	if err = proofs.Put(index(z.Pin.Generation), entry); err != nil {
+		return head, err
+	}
+	data, err := json.Marshal(resume{s.prior(), z.Pin, head})
+	if err != nil {
+		return head, err
+	}
+	if err = b.Put([]byte("state"), data); err != nil {
+		return head, err
+	}
+	return head, b.Put([]byte("mac"), s.seal(data, raw, cp))
+}
+
+func (s *Store) loadTip(tx *bolt.Tx) error {
+	b := tx.Bucket(tip)
+	a, c, h := tx.Bucket(archive), tx.Bucket(checkpoints), b.Bucket(history)
+	if a == nil || c == nil || h == nil {
+		return invalid
+	}
+	k, raw := a.Cursor().Last()
+	ck, cp := c.Cursor().Last()
+	hk, entry := h.Cursor().Last()
+	data := b.Get([]byte("state"))
+	var r resume
+	if !hmac.Equal(b.Get([]byte("mac")), s.seal(data, raw, cp)) || json.Unmarshal(data, &r) != nil {
+		return invalid
+	}
+	if r.Pin.Generation == 0 || !bytes.Equal(k, index(r.Pin.Generation)) || !bytes.Equal(k, ck) || !bytes.Equal(k, hk) {
+		return invalid
+	}
+	if len(entry) < proofOffset || sha256.Sum256(entry) != r.Head {
+		return invalid
+	}
+	if r.Pin.Generation > 1 {
+		s.zone = &enrollment.Zone{Pin: r.Prior}
+	}
+	var m Mutation
+	if json.Unmarshal(raw, &m) != nil {
+		return invalid
+	}
+	z, want, err := s.validate(a, m)
+	if err != nil || !bytes.Equal(cp, want) || !reflect.DeepEqual(z.Pin, r.Pin) {
+		return invalid
+	}
+	proof, err := z.Authority()
+	if err != nil || !bytes.Equal(entry[proofOffset:], proof) {
+		return invalid
+	}
+	s.zone, s.head = z, r.Head
+	return nil
+}
+
+func (s *Store) replay(tx *bolt.Tx, migrate bool) error {
+	a, c := tx.Bucket(archive), tx.Bucket(checkpoints)
+	if a == nil || c == nil {
+		return invalid
+	}
+	cur := c.Cursor()
+	ck, cp := cur.First()
+	err := a.ForEach(func(k, raw []byte) error {
+		var m Mutation
+		if json.Unmarshal(raw, &m) != nil {
+			return invalid
+		}
+		z, want, err := s.validate(a, m)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(k, index(z.Pin.Generation)) || !bytes.Equal(k, ck) || !bytes.Equal(cp, want) {
+			return invalid
+		}
+		if migrate {
+			s.head, err = s.saveTip(tx, z, raw, cp)
+			if err != nil {
+				return err
+			}
+		} else {
+			proof, err := z.Authority()
+			if err != nil {
+				return err
+			}
+			entry := s.historyRow(z.Pin.Generation, raw, cp, proof)
+			if !bytes.Equal(entry, tx.Bucket(tip).Bucket(history).Get(k)) {
+				return invalid
+			}
+			s.head = sha256.Sum256(entry)
+		}
+		s.zone = z
+		ck, cp = cur.Next()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if ck != nil || s.zone == nil {
+		return invalid
+	}
+	return nil
+}
+
+// VerifyArchive independently replays all archived generations and checks the live tip.
+func (s *Store) VerifyArchive() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.db.View(func(tx *bolt.Tx) error {
+		if s.zone == nil {
+			k, _ := tx.Bucket(archive).Cursor().Last()
+			if k != nil || tx.Bucket(checkpoints) != nil || tx.Bucket(tip) != nil {
+				return invalid
+			}
+			return nil
+		}
+		check := &Store{key: s.key, pin: s.pin, sealKey: s.sealKey}
+		if tx.Bucket(tip) == nil || check.loadTip(tx) != nil || check.head != s.head || !reflect.DeepEqual(check.zone.Pin, s.zone.Pin) {
+			return invalid
+		}
+		audit := &Store{key: s.key, pin: s.pin, sealKey: s.sealKey}
+		if err := audit.replay(tx, false); err != nil {
+			return err
+		}
+		if audit.head != s.head || !reflect.DeepEqual(audit.zone.Pin, s.zone.Pin) {
+			return invalid
+		}
+		return nil
+	})
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Generation() uint64 {
 	s.mu.RLock()
@@ -156,7 +340,14 @@ func (s *Store) validate(b *bolt.Bucket, m Mutation) (*enrollment.Zone, []byte, 
 	}
 	if m.Rollback != 0 {
 		var old Mutation
-		if m.Rollback >= gen || json.Unmarshal(b.Get(index(m.Rollback)), &old) != nil || !restored(old.Records, m.Records) {
+		if m.Rollback >= gen {
+			return nil, nil, invalid
+		}
+		k := index(m.Rollback)
+		raw := b.Get(k)
+		cp := b.Tx().Bucket(checkpoints).Get(k)
+		row := b.Tx().Bucket(tip).Bucket(history).Get(k)
+		if len(row) < proofOffset || !hmac.Equal(row[sha256.Size:proofOffset], s.seal(k, raw, cp)) || json.Unmarshal(raw, &old) != nil || !restored(old.Records, m.Records) {
 			return nil, nil, invalid
 		}
 	}
@@ -185,18 +376,13 @@ func (s *Store) Apply(m Mutation) (rejected, storage error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var z *enrollment.Zone
-	var proof []byte
+	var head [32]byte
 	storage = s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(archive)
 		var cp []byte
 		z, cp, rejected = s.validate(b, m)
 		if rejected != nil {
 			return nil
-		}
-		var err error
-		proof, err = z.Authority()
-		if err != nil {
-			return err
 		}
 		raw, err := json.Marshal(m)
 		if err != nil {
@@ -206,14 +392,18 @@ func (s *Store) Apply(m Mutation) (rejected, storage error) {
 		if err = b.Put(k, raw); err != nil {
 			return err
 		}
-		c, err := tx.CreateBucketIfNotExists([]byte("checkpoints"))
+		c, err := tx.CreateBucketIfNotExists(checkpoints)
 		if err != nil {
 			return err
 		}
-		return c.Put(k, cp)
+		if err = c.Put(k, cp); err != nil {
+			return err
+		}
+		head, err = s.saveTip(tx, z, raw, cp)
+		return err
 	})
 	if storage == nil && rejected == nil {
-		s.history = append(s.history, proof)
+		s.head = head
 		s.zone = z
 		close(s.changed)
 		s.changed = make(chan struct{})
@@ -228,7 +418,7 @@ func (s *Store) Commit(m Mutation) error {
 
 func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]byte, enrollment.Cursor, <-chan struct{}, error) {
 	s.mu.RLock()
-	z, changed, history := s.zone, s.changed, s.history
+	z, changed, head := s.zone, s.changed, s.head
 	s.mu.RUnlock()
 	if z == nil || z.Pin.Generation < minimum {
 		return nil, c, changed, w.Fail(w.ROLLBACK, "generation floor")
@@ -240,10 +430,32 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 		c = enrollment.Cursor{}
 	}
 	raw, next, err := z.Publish(s.key, dev, now, c, s.mappings...)
-	if err == nil && c.Generation == 0 && len(history) > 1 {
-		prefix := make([][]byte, 0, len(history)-1+len(raw))
-		for _, proof := range history[:len(history)-1] {
-			prefix = append(prefix, bytes.Clone(proof))
+	if err == nil && c.Generation == 0 && z.Pin.Generation > 1 {
+		if z.Pin.Generation > 4096 {
+			return nil, c, changed, w.Fail(w.LIMIT, "history")
+		}
+		prefix := make([][]byte, z.Pin.Generation-1)
+		err = s.db.View(func(tx *bolt.Tx) error {
+			proofs := tx.Bucket(tip).Bucket(history)
+			size := 0
+			for i := z.Pin.Generation; i > 0; i-- {
+				entry := proofs.Get(index(i))
+				if len(entry) < proofOffset || sha256.Sum256(entry) != head {
+					return invalid
+				}
+				copy(head[:], entry)
+				if i < z.Pin.Generation {
+					size += len(entry) - proofOffset + 4
+					if size > enrollment.MaxBundle {
+						return w.Fail(w.LIMIT, "history")
+					}
+					prefix[i-1] = bytes.Clone(entry[proofOffset:])
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, c, changed, err
 		}
 		raw = append(prefix, raw...)
 	}
