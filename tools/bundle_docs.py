@@ -21,7 +21,7 @@ FENCE_OPEN_RE = re.compile(r"^( {0,3})([`~]{3,})(.*)$")
 MAP_START = "<!-- MAP-START -->"
 MAP_END = "<!-- MAP-END -->"
 MAP_LINE = re.compile(r"^-\s+(\S+\.md):\s+(\S+)\s*$")
-SKIP_NAMES = frozenset({"readme.md", "log.md"})
+SKIP_NAMES = frozenset({"readme.md", "log.md", "qa-report.md"})
 INDEX_TYPE_ORDER = ("Overview", "Guide", "Playbook", "Reference", "Decision")
 
 MONOLITH_TYPE = "Documentation Bundle"

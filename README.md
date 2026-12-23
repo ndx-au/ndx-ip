@@ -39,7 +39,13 @@ CGO_ENABLED=0 go build ./...
 CGO_ENABLED=0 go test -count=1 ./...
 ```
 
-2. Run the two-process Mode 0 proving demo over loopback UDP:
+2. Run the pinned wire conformance vectors locally:
+
+```sh
+CGO_ENABLED=0 go test -count=1 ./conformance
+```
+
+3. Run the two-process Mode 0 proving demo over loopback UDP:
 
 ```sh
 CGO_ENABLED=0 go build -o ./ndxctl ./cmd/ndxctl
@@ -47,6 +53,9 @@ CGO_ENABLED=0 go build -o ./ndxctl ./cmd/ndxctl
 ```
 
 <!-- ndx-ste-mode: description -->
+
+The files under `conformance/testdata/v3/` are verbatim pinned copies of the upstream protocol fixture set (see [`conformance/testdata/v3/PIN.txt`](conformance/testdata/v3/PIN.txt)).
+Fixture regeneration scripts live in the separate `NDX-Protocol-docs` repository, not in this checkout.
 
 ## Documentation and guides
 

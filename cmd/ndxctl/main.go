@@ -38,20 +38,35 @@ func main() {
 }
 
 func read(path string) ([]byte, error) {
-	f, e := os.Open(path)
+	return readLimited(path, enrollment.MaxBundle)
+}
+
+func readLimited(path string, limit int) ([]byte, error) {
+	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if e != nil {
 		return nil, e
 	}
 	defer f.Close()
-	b, e := io.ReadAll(io.LimitReader(f, enrollment.MaxBundle+1))
-	if len(b) > enrollment.MaxBundle {
+	info, e := f.Stat()
+	if e != nil {
+		return nil, e
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected regular file")
+	}
+	b, e := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if len(b) > limit {
 		return nil, w.Fail(w.LIMIT, "file size")
 	}
 	return b, e
 }
 
 func load(path string, v any) error {
-	b, e := read(path)
+	limit := enrollment.MaxBundle
+	if _, ok := v.(*networkState); ok {
+		limit = maxState
+	}
+	b, e := readLimited(path, limit)
 	if e != nil {
 		return e
 	}
@@ -66,6 +81,9 @@ func save(path string, v any) error {
 		if e != nil {
 			return e
 		}
+	}
+	if _, ok := v.(*networkState); ok && len(b) > maxState {
+		return w.Fail(w.LIMIT, "state size")
 	}
 	dir := filepath.Dir(path)
 	f, e := os.CreateTemp(dir, ".pending-")
@@ -95,7 +113,20 @@ func save(path string, v any) error {
 	return d.Sync()
 }
 
+// Allow room for the original state plus a base64-encoded maximum bundle.
+const maxState = 3 * enrollment.MaxBundle
+
+type networkState struct {
+	enrollment.Network
+	// Sequence identifies the pending generation. Omit the bytes once published.
+	Pending []byte `json:"pending,omitempty"`
+}
+
 func run(args []string) error {
+	return runAt(args, uint64(time.Now().Unix()), save)
+}
+
+func runAt(args []string, now uint64, persist func(string, any) error) error {
 	flags := flag.NewFlagSet("ndxctl", flag.ContinueOnError)
 	dir := flags.String("dir", ".ndx", "private state directory")
 	show := flags.Bool("version", false, "print version")
@@ -117,17 +148,20 @@ func run(args []string) error {
 	if len(a) == 0 {
 		return errors.New(usage)
 	}
-	path := func(name string) string { return filepath.Join(*dir, name) }
-	now := uint64(time.Now().Unix())
+	absolute, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+	path := func(name string) string { return filepath.Join(absolute, name) }
 	if a[0] == "init" {
 		if len(a) > 2 || len(a) == 2 && a[1] != "--recovery" {
 			return errors.New(usage)
 		}
-		if e := os.Mkdir(*dir, 0700); e != nil {
+		if e := os.Mkdir(absolute, 0700); e != nil {
 			return e
 		}
 	}
-	lock, e := os.Open(*dir)
+	lock, e := os.OpenFile(absolute, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if e != nil {
 		return e
 	}
@@ -136,7 +170,7 @@ func run(args []string) error {
 	if e != nil {
 		return e
 	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return errors.New("state directory requires private permissions")
 	}
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
@@ -204,7 +238,7 @@ func run(args []string) error {
 		fmt.Println("verified generation", pin.Generation)
 		return nil
 	}
-	var n enrollment.Network
+	var n networkState
 	standalone := false
 	if e = load(state, &n); e != nil {
 		if !errors.Is(e, os.ErrNotExist) || a[0] != "recover" {
@@ -217,6 +251,10 @@ func run(args []string) error {
 		if n.Root, e = read(path("root.ndx")); e != nil {
 			return e
 		}
+	}
+	build := len(a) == 2 && a[0] == "bundle" && a[1] == "build"
+	if n.Pending != nil && !build {
+		return fmt.Errorf("generation %d pending: rerun bundle build before changing state", n.Sequence)
 	}
 	var result string
 	switch {
@@ -267,19 +305,31 @@ func run(args []string) error {
 		if e = n.Grant(w.Token(a[1]), w.Token(a[2]), now); e != nil {
 			return e
 		}
-	case len(a) == 2 && a[0] == "bundle" && a[1] == "build":
-		b, e := n.Build(now)
-		if e != nil {
+	case build:
+		if n.Pending == nil {
+			n.Pending, e = n.Build(now)
+			if e != nil {
+				return e
+			}
+			if e = persist(state, &n); e != nil {
+				return e
+			}
+		} else {
+			// A previous attempt may have renamed state but failed its directory sync.
+			if e = lock.Sync(); e != nil {
+				return e
+			}
+		}
+		name := fmt.Sprintf("bundle-%d.ndx", n.Sequence)
+		result = filepath.Join(*dir, name)
+		if e = persist(path(name), n.Pending); e != nil {
 			return e
 		}
-		result = path(fmt.Sprintf("bundle-%d.ndx", n.Sequence))
-		if e = save(result, b); e != nil {
-			return e
-		}
+		n.Pending = nil
 	default:
 		return errors.New(usage)
 	}
-	if e = save(state, &n); e != nil {
+	if e = persist(state, &n); e != nil {
 		return e
 	}
 	if result != "" {

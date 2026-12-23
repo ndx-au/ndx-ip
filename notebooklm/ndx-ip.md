@@ -6,7 +6,7 @@ tags: [ndx-ip, documentation, notebooklm, post-quantum, wireguard]
 status: stable
 generated:
   by: "process:bundle_docs"
-  at: "2026-12-23T00:33:08Z"
+  at: "2026-12-23T05:34:20Z"
 sources:
   - id: index
     resource: ../docs/index.md
@@ -206,54 +206,54 @@ The demo then tests five security controls:
 
 <!-- ndx-ste-mode: procedure -->
 
-1. Create a private state directory with mode `0700`:
+1. Create a private parent directory with mode `0700`:
 
 ```sh
-mkdir -m 0700 ./lab-ca
+mkdir -m 0700 ./ndx-lab
 ```
 
-2. Initialize the network root, offline directory key, and 2-of-3 recovery shares:
+2. Initialize the network root, offline directory key, and 2-of-3 recovery shares in a new child directory (`ndxctl init` creates `./ndx-lab/lab-ca` and refuses existing directories):
 
 ```sh
-./bin/ndxctl -dir ./lab-ca init --recovery
+./bin/ndxctl -dir ./ndx-lab/lab-ca init --recovery
 ```
 
 3. Create a site named `east` on subnet `42`:
 
 ```sh
-./bin/ndxctl -dir ./lab-ca site create east 42
+./bin/ndxctl -dir ./ndx-lab/lab-ca site create east 42
 ```
 
 4. Enroll two nodes named `reader` and `sensor`:
 
 ```sh
-./bin/ndxctl -dir ./lab-ca enroll east reader
-./bin/ndxctl -dir ./lab-ca enroll east sensor
+./bin/ndxctl -dir ./ndx-lab/lab-ca enroll east reader
+./bin/ndxctl -dir ./ndx-lab/lab-ca enroll east sensor
 ```
 
 5. Grant `reader` read access to the default `inventory` service on `sensor`:
 
 ```sh
-./bin/ndxctl -dir ./lab-ca grant reader sensor
+./bin/ndxctl -dir ./ndx-lab/lab-ca grant reader sensor
 ```
 
 6. Build the generation-1 signed static bundle:
 
 ```sh
-./bin/ndxctl -dir ./lab-ca bundle build
+./bin/ndxctl -dir ./ndx-lab/lab-ca bundle build
 ```
 
 7. Copy `pin.json` and `bundle-1.ndx` to a separate verifier directory and test offline verification:
 
 ```sh
-mkdir -m 0700 ./verifier
-cp ./lab-ca/pin.json ./verifier/pin.json
-./bin/ndxctl -dir ./verifier bundle verify ./lab-ca/bundle-1.ndx
+mkdir -m 0700 ./ndx-lab/verifier
+cp ./ndx-lab/lab-ca/pin.json ./ndx-lab/verifier/pin.json
+./bin/ndxctl -dir ./ndx-lab/verifier bundle verify ./ndx-lab/lab-ca/bundle-1.ndx
 ```
 
 <!-- ndx-ste-mode: description -->
 
-`ndxctl init --recovery` writes `state.json` (mode `0600`), `pin.json`, `root.ndx`, `recovery.json`, three `share-N.json` files, and three `share-N.json.key` files.
+`ndxctl init --recovery` creates the target directory with mode `0700`, writes `state.json` (mode `0600`), `pin.json`, `root.ndx`, `recovery.json`, three `share-N.json` files, and three `share-N.json.key` files, and fails if the target directory already exists.
 Never copy `state.json` to runtime hosts or version control.
 Each verifier host requires only its initial `pin.json` (delivered over an authenticated channel) and successive `bundle-N.ndx` files.
 

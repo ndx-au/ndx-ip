@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: '0'
+      GOFLAGS: '-p=2'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,8 +33,13 @@ jobs:
         run: go vet ./...
       - name: Build
         run: go build ./...
-      - name: Test
-        run: go test -count=1 ./...
+      - name: Test event checker
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Test and require Linux socket passes
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -json -count=1 ./... | python3 tools/check_go_test_events.py
       - name: Cross-build BSD and macOS
         run: |
           for target in openbsd/amd64 openbsd/arm64 freebsd/amd64 freebsd/arm64 darwin/arm64 linux/arm64; do
