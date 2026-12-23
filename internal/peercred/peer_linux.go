@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package broker
+package peercred
 
 import (
 	"net"
 	"syscall"
 )
 
-func allowed(c *net.UnixConn, uid int) bool {
+func Matches(c *net.UnixConn, uid int) bool {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return false

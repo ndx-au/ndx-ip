@@ -2,7 +2,7 @@
 
 //go:build openbsd
 
-package broker
+package peercred
 
 import (
 	"encoding/binary"
@@ -10,7 +10,7 @@ import (
 	"syscall"
 )
 
-func allowed(c *net.UnixConn, uid int) bool {
+func Matches(c *net.UnixConn, uid int) bool {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return false

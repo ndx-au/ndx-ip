@@ -102,3 +102,66 @@ C2 writes require `POST`, a non-read action, `operation_id` (`X-Ndx-Operation-Id
 The broker rejects redirects as dial targets and never follows them.
 It limits each response body to 1 MiB and each call to 30 seconds.
 Policy failures return HTTP 403.
+
+## Forward verified inbound requests
+
+Ingress is opt-in. Use `--socket` alone for the outbound broker, `--ingress`
+alone for inbound forwarding, or both for one shared engine. Keep the routing
+file and target socket directory under trusted ownership. For example, save
+the following JSON in `/etc/ndx/ingress.json`.
+
+```json
+{
+  "services": [
+    {"name":"inventory","action":"read","consequence":1,"port":443,"protocol":6,
+     "target":"/run/app/inventory.sock","expected_target_uid":1002},
+    {"name":"jobs","action":"invoke","consequence":2,"port":8443,"protocol":6,
+     "target":"/run/app/jobs.sock","expected_target_uid":1002}
+  ]
+}
+```
+
+```sh
+ndx-netd serve --state /var/lib/ndx/device.json --bundle /var/lib/ndx/view.cbor \
+  --ingress /etc/ndx/ingress.json
+```
+
+Each entry selects one signed TCP service, action and consequence on a distinct
+overlay port. A route without an admitted caller waits for a matching view.
+The daemon checks each request against the current inbound grant. A fatal
+directory error stops all listeners. The optional `expected_target_uid` checks
+kernel credentials on every connected Unix socket before sending any bytes.
+The receiving service must also authenticate the daemon UID.
+
+### PNX1 wire contract
+
+Use one Unix stream per request. Each direction sends the four ASCII bytes
+`PNX1`, a big-endian unsigned 32-bit metadata length, UTF-8 JSON metadata,
+a big-endian unsigned 64-bit body length and exactly that many raw bytes.
+The metadata limit is 16 KiB in each direction. Reject duplicate, missing
+or unknown fields, malformed UTF-8, nulls and trailing bytes.
+
+The [fixture corpus](../../ingress/phc/testdata/frames.json) encodes each entire
+frame in standard base64 under `frame_base64`, alongside its direction and
+expected validity. The [metadata types](../../ingress/phc/codec.go) define
+the exact case-sensitive keys. All fields are required except `operation_id`,
+which must appear only on C2 and is mandatory there.
+
+* `peer` carries a canonical device ID, four lowercase 64-digit hex identifiers,
+  a canonical unsigned decimal string `generation` and numeric Unix seconds
+  `expires_at`. The service fields match the configured route.
+* `request` carries the method, a clean broker path, empty `query`, headers
+  and the C2 operation ID from `X-Ndx-Operation-Id`. The top-level
+  `remaining_ms` is the remaining request budget in milliseconds, up to 30000.
+  C1 accepts GET with zero bytes. C2 accepts POST with up to 256 KiB.
+  The target enforces application routes, payload validation and deduplication.
+* Responses carry numeric `status` and `headers`, with up to 1 MiB of body.
+  Redirects are rejected. Header keys are lowercase and values are arrays of
+  strings. Requests allow `accept`, `content-type`, `if-none-match`, `if-match`
+  and `x-request-id`. Responses allow `content-type`, `etag`, `cache-control`,
+  `retry-after`, `x-request-id` and `x-ndx-operation-id`.
+
+Start dispatch at the declared request length. The daemon keeps its write
+half open and closes on cancellation. Watch for EOF or reset during dispatch
+and abort work immediately. After one response the target must close its
+write half so the daemon can rule out trailing data.

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build freebsd
+//go:build freebsd || darwin
 
-package broker
+package peercred
 
 import (
 	"net"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -20,7 +21,7 @@ type xucred struct {
 	_       uintptr
 }
 
-func allowed(c *net.UnixConn, uid int) bool {
+func Matches(c *net.UnixConn, uid int) bool {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return false
@@ -29,7 +30,11 @@ func allowed(c *net.UnixConn, uid int) bool {
 	err = raw.Control(func(fd uintptr) {
 		const solLocal, localPeercred = 0, 1
 		var cred xucred
-		const size = uint32(unsafe.Sizeof(cred))
+		size := uint32(unsafe.Sizeof(cred))
+		if runtime.GOOS == "darwin" {
+			// Darwin ends at the groups array, without FreeBSD's final union.
+			size = uint32(unsafe.Offsetof(cred.Groups) + unsafe.Sizeof(cred.Groups))
+		}
 		n := size
 		_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, solLocal, localPeercred,
 			uintptr(unsafe.Pointer(&cred)), uintptr(unsafe.Pointer(&n)), 0)

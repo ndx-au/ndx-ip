@@ -75,9 +75,9 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 			var forbidden []string
 			switch {
 			case within(source, modulePath+"/core"):
-				forbidden = []string{"overlay", "relay", "directory", "enrollment", "cmd"}
+				forbidden = []string{"overlay", "relay", "directory", "enrollment", "cmd", "ingress"}
 			case within(source, modulePath+"/overlay"):
-				forbidden = []string{"relay", "directory", "cmd"}
+				forbidden = []string{"relay", "directory", "cmd", "ingress"}
 			}
 			for _, subtree := range forbidden {
 				if within(target, modulePath+"/"+subtree) {
@@ -191,7 +191,7 @@ func TestNoLocalModuleReplacements(t *testing.T) {
 
 func TestPackageBoundaryKnownBadControl(t *testing.T) {
 	for _, source := range []string{"core/identity", "overlay/transport"} {
-		for _, target := range []string{"overlay/address", "relay", "directory/state", "enrollment", "cmd/ndx-netd"} {
+		for _, target := range []string{"overlay/address", "relay", "directory/state", "enrollment", "cmd/ndx-netd", "ingress", "ingress/phc"} {
 			if strings.HasPrefix(source, "overlay/") && (target == "overlay/address" || target == "enrollment") {
 				continue
 			}

@@ -32,6 +32,7 @@ import (
 	"github.com/ndx-au/ndx-ip/directory/consensus"
 	"github.com/ndx-au/ndx-ip/directory/snapshot"
 	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/ingress"
 	"github.com/ndx-au/ndx-ip/internal/version"
 	"github.com/ndx-au/ndx-ip/overlay/transport"
 	"github.com/ndx-au/ndx-ip/relay"
@@ -193,11 +194,12 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println("ndx-netd", version.Version)
 		return nil
 	}
-	usage := errors.New("use serve --socket PATH --state FILE [--bundle FILE] [--uid UID]")
+	usage := errors.New("use serve --state FILE [--bundle FILE] [--socket PATH [--uid UID]] [--ingress FILE]")
 	if len(args) == 0 || args[0] != "serve" {
 		return usage
 	}
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	ingressFile := flags.String("ingress", "", "optional PNX1 routing file")
 	socket := flags.String("socket", "", "absolute socket path")
 	path := flags.String("state", "", "private device state")
 	bundle := flags.String("bundle", "", "signed Mode 0 bundle")
@@ -205,8 +207,19 @@ func run(ctx context.Context, args []string) error {
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *path == "" || *socket == "" || flags.NArg() != 0 {
+	if *path == "" || (*socket == "" && *ingressFile == "") || flags.NArg() != 0 {
 		return usage
+	}
+	var routes []ingress.Route
+	if *ingressFile != "" {
+		data, err := os.ReadFile(*ingressFile)
+		if err != nil {
+			return err
+		}
+		routes, err = ingress.ParseConfig(data)
+		if err != nil {
+			return err
+		}
 	}
 	for _, name := range []string{filepath.Dir(*path), *path} {
 		info, err := os.Lstat(name)
@@ -263,11 +276,7 @@ func run(ctx context.Context, args []string) error {
 		defer hb.Client.Close()
 	}
 	serve := func(ctx context.Context, e *transport.Engine) error {
-		l, err := broker.ListenUnix(*socket, *uid)
-		if err != nil {
-			return err
-		}
-		return broker.New(e).Serve(ctx, l)
+		return serveServices(ctx, e, *socket, *uid, routes)
 	}
 	if s.Pin.OnlineMode == 0 {
 		data, err := os.ReadFile(*bundle)
@@ -282,6 +291,34 @@ func run(ctx context.Context, args []string) error {
 		return serve(ctx, e)
 	}
 	return follow(ctx, s, cfg, serve)
+}
+
+// All listeners share a trust lifetime. Stop siblings on the first exit
+// and wait for each listener to release its resources before returning.
+func serveServices(ctx context.Context, e *transport.Engine, socket string, uid int, routes []ingress.Route) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	count := len(routes)
+	done := make(chan error, count+1)
+	if socket != "" {
+		l, err := broker.ListenUnix(socket, uid)
+		if err != nil {
+			return err
+		}
+		count++
+		go func() { done <- broker.New(e).Serve(ctx, l) }()
+	}
+	for _, r := range routes {
+		go func() { done <- r.Serve(ctx, e) }()
+	}
+	var first error
+	for range count {
+		if err := <-done; first == nil && err != nil {
+			first = err
+		}
+		cancel()
+	}
+	return first
 }
 
 func follow(ctx context.Context, s state, cfg transport.Config, serve func(context.Context, *transport.Engine) error) error {
