@@ -41,7 +41,7 @@ type Engine struct {
 	persist    func(enrollment.Pin) error
 	local      admission.Peer
 	endpoints  map[w.ID]netip.AddrPort
-	cert       tls.Certificate
+	cert       *certificateProvider
 	dev        *device.Device
 	stack      *netstack.Net
 	gate       *filter
@@ -85,7 +85,7 @@ func openTable(c Config, t *admission.Table) (*Engine, error) {
 	if err != nil || w.ID(key.PublicKey().Bytes()) != local.Key {
 		return nil, w.Fail(w.TRUST, "WireGuard key")
 	}
-	cert, err := certificate(c.TLS, local.PeerIdentity)
+	cert, err := newCertificateProvider(c.TLS, local.PeerIdentity, time.Now)
 	if err != nil {
 		return nil, err
 	}

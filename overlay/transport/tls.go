@@ -5,12 +5,13 @@ package transport
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"math/big"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/ndx-au/ndx-ip/core/identity"
@@ -24,29 +25,56 @@ const (
 	StreamALPN = "ndx-stream-v1"
 )
 
-func certificate(seed []byte, local service.PeerIdentity) (tls.Certificate, error) {
+// certificateProvider publishes immutable certificates. Both sides of mutual
+// TLS share a cache and the same enrolled key for the lifetime of the engine.
+type certificateProvider struct {
+	mu     sync.Mutex
+	key    ed25519.PrivateKey
+	local  service.PeerIdentity
+	clock  func() time.Time
+	cached *tls.Certificate
+}
+
+func newCertificateProvider(seed []byte, local service.PeerIdentity, clock func() time.Time) (*certificateProvider, error) {
 	if len(seed) != ed25519.SeedSize {
-		return tls.Certificate{}, w.Fail(w.TRUST, "TLS seed")
+		return nil, w.Fail(w.TRUST, "TLS seed")
 	}
-	key := ed25519.NewKeyFromSeed(seed)
-	now := time.Now()
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: identity.DeviceID(local.Device).String()}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(25 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
-	der, err := x509.CreateCertificate(nil, template, template, key.Public(), key)
+	p := &certificateProvider{key: ed25519.NewKeyFromSeed(seed), local: local, clock: clock}
+	// Reject mismatched enrollment before opening the device.
+	if _, err := p.get(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *certificateProvider) get() (*tls.Certificate, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.clock()
+	if c := p.cached; c != nil && !now.Before(c.Leaf.NotBefore) && c.Leaf.NotAfter.Sub(now) > 6*time.Hour {
+		return c, nil
+	}
+	template := &x509.Certificate{
+		Subject:   pkix.Name{CommonName: identity.DeviceID(p.local.Device).String()},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(25 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, p.key.Public(), p.key)
 	if err != nil {
-		return tls.Certificate{}, err
+		return nil, err
 	}
 	leaf, err := x509.ParseCertificate(der)
 	if err != nil {
-		return tls.Certificate{}, err
+		return nil, err
 	}
-	if err = match(leaf, local); err != nil {
-		return tls.Certificate{}, err
+	if err = match(leaf, p.local, now); err != nil {
+		return nil, err
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, nil
+	p.cached = &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: p.key, Leaf: leaf}
+	return p.cached, nil
 }
 
-func match(c *x509.Certificate, p service.PeerIdentity) error {
-	now := time.Now()
+func match(c *x509.Certificate, p service.PeerIdentity, now time.Time) error {
 	if now.Before(c.NotBefore) || !now.Before(c.NotAfter) || c.Subject.CommonName != identity.DeviceID(p.Device).String() || sha256.Sum256(c.RawSubjectPublicKeyInfo) != p.SPKI {
 		return w.Fail(w.TRUST, "peer certificate")
 	}
@@ -60,9 +88,9 @@ func hybrid(cs tls.ConnectionState) error {
 	return nil
 }
 
-func config(cert tls.Certificate, peer service.PeerIdentity, server bool, alpn string) *tls.Config {
+func config(cert *certificateProvider, peer service.PeerIdentity, server bool, alpn string) *tls.Config {
 	c := &tls.Config{
-		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
+		Time: cert.clock, MinVersion: tls.VersionTLS13,
 		CurvePreferences:       []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024},
 		SessionTicketsDisabled: true, NextProtos: []string{alpn},
 		// The signed device record is the trust anchor for both directions.
@@ -74,11 +102,14 @@ func config(cert tls.Certificate, peer service.PeerIdentity, server bool, alpn s
 			if len(cs.PeerCertificates) != 1 || cs.NegotiatedProtocol != alpn {
 				return w.Fail(w.POLICY, "mutual TLS and ALPN "+alpn+" required")
 			}
-			return match(cs.PeerCertificates[0], peer)
+			return match(cs.PeerCertificates[0], peer, cert.clock())
 		},
 	}
 	if server {
 		c.ClientAuth = tls.RequireAnyClientCert
+		c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert.get() }
+	} else {
+		c.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert.get() }
 	}
 	return c
 }
