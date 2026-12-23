@@ -30,6 +30,13 @@ type VerifiedService struct {
 	Generation, Expires        uint64
 }
 
+// SameAuthority compares authenticated authority independently of its lifetime.
+// Callers must also check current validity and uninterrupted admission.
+func (v VerifiedService) SameAuthority(other VerifiedService) bool {
+	return v.Ref == other.Ref && v.Peer == other.Peer && v.Network == other.Network &&
+		v.Capability == other.Capability && v.Grant == other.Grant && v.Generation == other.Generation
+}
+
 // Each instance is bound to a provisioned local principal. Decisions
 // describe evidence and never substitute for a fresh check at Dial or Accept.
 type IdentityProvider interface{ Identity() (PeerIdentity, error) }

@@ -1,0 +1,22 @@
+[
+  {"kind":"identity","valid":true,"payload":{"device_id":"ndi:aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq","incarnation":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5],"spki":[6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6],"address":"fd00::1","generation":1,"peers":1}},
+  {"kind":"identity","valid":false,"payload":{"device_id":"ndi:aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq","generation":"1"}},
+  {"kind":"resolve","valid":true,"payload":{"device_id":"ndi:aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba","services":[{"Node":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"Name":"inventory","Protocol":6,"Port":443,"Actions":["read"],"Class":1}],"stale":false}},
+  {"kind":"resolve","valid":false,"payload":{"services":"inventory"}},
+  {"kind":"verify","valid":true,"payload":{"Provider":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"Name":"inventory","Action":"read","Port":443,"Protocol":6,"Class":1}},
+  {"kind":"verify","valid":false,"payload":{"Provider":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"Name":"inventory","Action":"read","Port":-1,"Protocol":6,"Class":1}},
+  {"kind":"verified","valid":true,"payload":{"Ref":{"Provider":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"Name":"inventory","Action":"read","Port":443,"Protocol":6,"Class":1},"Peer":{"Device":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"Incarnation":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"SPKI":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"Address":"fd00::2"},"Network":[8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8],"Capability":[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],"Grant":[10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10],"Generation":1,"Expires":2000000000}},
+  {"kind":"verified","valid":false,"payload":{"Generation":-1}},
+  {"kind":"call_c1","valid":true,"payload":{"name":"provider.default.ndx.internal","service_name":"inventory","action":"read","consequence":1}},
+  {"kind":"call_c1","valid":false,"payload":{"name":"provider.default.ndx.internal","service_name":"inventory","action":"read","consequence":1,"operation_id":"unexpected"}},
+  {"kind":"call_c2","valid":true,"payload":{"target_device_id":"ndi:aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba","service_name":"jobs","action":"invoke","consequence":2,"method":"POST","path":"/jobs/1","operation_id":"job:1","content_type":"application/json","body":"e30="}},
+  {"kind":"call_c2","valid":false,"payload":{"target_device_id":"ndi:aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba","service_name":"jobs","action":"invoke","consequence":2,"method":"POST","path":"/jobs/1","content_type":"application/json","body":"e30="}},
+  {"kind":"response","valid":true,"payload":{"status":200,"headers":{"Content-Type":["application/json"]},"body":"e30="}},
+  {"kind":"response","valid":false,"payload":{"status":200,"headers":{},"body":"!"}},
+  {"kind":"error","valid":true,"payload":{"status":403,"body":"DENIED\n"}},
+  {"kind":"error","valid":false,"payload":{"status":403,"body":"UNKNOWN\n"}},
+  {"kind":"error","valid":true,"payload":{"status":403,"body":"STALE\n"}},
+  {"kind":"error","valid":true,"payload":{"status":403,"body":"REPLAY\n"}},
+  {"kind":"error","valid":true,"payload":{"status":403,"body":"REVOKED\n"}},
+  {"kind":"error","valid":true,"payload":{"status":403,"body":"LIMIT\n"}}
+]

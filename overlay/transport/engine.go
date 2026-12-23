@@ -36,19 +36,21 @@ type Config struct {
 }
 
 type Engine struct {
-	mu        sync.Mutex
-	pin       enrollment.Pin
-	persist   func(enrollment.Pin) error
-	local     admission.Peer
-	endpoints map[w.ID]netip.AddrPort
-	cert      tls.Certificate
-	dev       *device.Device
-	stack     *netstack.Net
-	gate      *filter
-	table     *admission.Table
-	sessions  map[*tracked]w.ID
-	timer     *time.Timer
-	closed    bool
+	mu         sync.Mutex
+	pin        enrollment.Pin
+	persist    func(enrollment.Pin) error
+	local      admission.Peer
+	endpoints  map[w.ID]netip.AddrPort
+	cert       tls.Certificate
+	dev        *device.Device
+	stack      *netstack.Net
+	gate       *filter
+	table      *admission.Table
+	lifetime   context.Context
+	invalidate context.CancelFunc
+	sessions   map[*tracked]w.ID
+	timer      *time.Timer
+	closed     bool
 }
 
 var _ service.Overlay = (*Engine)(nil)
@@ -126,6 +128,9 @@ func openTable(c Config, t *admission.Table) (*Engine, error) {
 // Caller holds mu. Deny packets before tearing down sessions and routes.
 func (e *Engine) block() {
 	e.gate.reset(nil)
+	if e.invalidate != nil {
+		e.invalidate()
+	}
 	if e.timer != nil {
 		e.timer.Stop()
 	}
@@ -158,6 +163,7 @@ func (e *Engine) activate(t *admission.Table) error {
 			return err
 		}
 	}
+	e.lifetime, e.invalidate = context.WithCancel(context.Background())
 	e.table = t
 	e.gate.reset(t)
 	e.expire(t)
@@ -209,6 +215,16 @@ func (e *Engine) ApplyBundle(raw []byte) error {
 
 func (e *Engine) ApplyRevocation(bundle []byte) error { return e.ApplyBundle(bundle) }
 func (e *Engine) Snapshot() *admission.Table          { e.mu.Lock(); defer e.mu.Unlock(); return e.table }
+
+// SnapshotWithLifetime returns the immutable view and a context canceled on
+// withdrawal, expiry or generation change. Overlapping renewals preserve it.
+// A nil table has no usable lifetime. Always check the table's validity too.
+func (e *Engine) SnapshotWithLifetime() (*admission.Table, context.Context) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.table, e.lifetime
+}
+
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -253,9 +269,9 @@ func (c *tracked) Close() error {
 	return c.Conn.Close()
 }
 
-func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedService, server bool, alpn string) (net.Conn, error) {
+func (e *Engine) secure(ctx context.Context, raw net.Conn, lifetime context.Context, v *service.VerifiedService, server bool, alpn string) (net.Conn, error) {
 	e.mu.Lock()
-	if e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil {
+	if lifetime.Err() != nil || e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil {
 		e.mu.Unlock()
 		raw.Close()
 		return nil, unavailable
@@ -284,10 +300,24 @@ func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedSer
 	}
 	e.mu.Lock()
 	_, active := e.sessions[c]
+	if active {
+		source := e.local.Device
+		if server {
+			source = v.Peer.Device
+		}
+		var current service.VerifiedService
+		current, err = e.table.Authorize(source, v.Ref, now())
+		if err == nil && !current.SameAuthority(*v) {
+			err = unavailable
+		}
+		*v = current
+	} else {
+		err = unavailable
+	}
 	e.mu.Unlock()
-	if !active || now() >= v.Expires {
+	if err != nil {
 		c.Close()
-		return nil, unavailable
+		return nil, err
 	}
 	return stream, nil
 }
@@ -305,7 +335,11 @@ func (e *Engine) DialStream(ctx context.Context, ref service.ServiceRef) (net.Co
 }
 
 func (e *Engine) dial(ctx context.Context, ref service.ServiceRef, alpn string) (net.Conn, service.VerifiedService, error) {
-	v, err := e.Verify(ref)
+	t, lifetime := e.SnapshotWithLifetime()
+	if t == nil {
+		return nil, service.VerifiedService{}, unavailable
+	}
+	v, err := t.Authorize(e.local.Device, ref, now())
 	if err != nil {
 		return nil, service.VerifiedService{}, err
 	}
@@ -313,7 +347,7 @@ func (e *Engine) dial(ctx context.Context, ref service.ServiceRef, alpn string) 
 	if err != nil {
 		return nil, service.VerifiedService{}, err
 	}
-	stream, err := e.secure(ctx, raw, v, false, alpn)
+	stream, err := e.secure(ctx, raw, lifetime, &v, false, alpn)
 	if err != nil {
 		return nil, service.VerifiedService{}, err
 	}
@@ -366,11 +400,11 @@ func (l *listener) AcceptVerified() (net.Conn, service.VerifiedService, error) {
 		if err != nil {
 			return nil, service.VerifiedService{}, err
 		}
-		t := l.engine.Snapshot()
+		t, lifetime := l.engine.SnapshotWithLifetime()
 		if t != nil {
 			v, err := t.Incoming(raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(), l.ref, now())
 			if err == nil {
-				stream, err := l.engine.secure(context.Background(), raw, v, true, l.alpn)
+				stream, err := l.engine.secure(context.Background(), raw, lifetime, &v, true, l.alpn)
 				if err == nil {
 					return stream, v, nil
 				}
@@ -410,8 +444,16 @@ func (e *Engine) ApplyView(raw [][]byte) error {
 		}
 	}
 	if renew {
-		e.table = t
+		// Persistence can outlast the old view while the expiry timer waits
+		// for mu. Check both views at the point of route replacement.
 		e.gate.mu.Lock()
+		at := now()
+		if e.table.Current(at) != nil || t.Current(at) != nil || e.lifetime.Err() != nil {
+			e.gate.mu.Unlock()
+			e.block()
+			return e.activate(t)
+		}
+		e.table = t
 		e.gate.table = t
 		e.gate.mu.Unlock()
 		e.expire(t)

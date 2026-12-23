@@ -21,6 +21,7 @@ import (
 
 	"github.com/ndx-au/ndx-ip/core/identity"
 	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/overlay/admission"
 	"github.com/ndx-au/ndx-ip/overlay/resolver"
 	"github.com/ndx-au/ndx-ip/overlay/service"
 	"github.com/ndx-au/ndx-ip/overlay/transport"
@@ -225,13 +226,14 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 		if (c.Name == "") == (c.TargetDeviceID == "") || !c.valid() {
 			return nil, denied
 		}
-		view := s.engine.Snapshot()
+		view, lifetime := s.engine.SnapshotWithLifetime()
 		if view == nil {
 			return nil, denied
 		}
 		var id w.ID
 		if c.Name != "" {
-			a, err := res.Lookup(c.Name, now)
+			res.Snapshot = func() *admission.Table { return view }
+			a, err := res.Lookup(c.Name, uint64(time.Now().Unix()))
 			if err != nil {
 				return nil, err
 			}
@@ -243,18 +245,14 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 			}
 			id = w.ID(dev)
 		}
-		t := s.engine.Snapshot()
-		if t != view {
-			return nil, denied
-		}
-		for _, record := range t.Services(id) {
+		for _, record := range view.Services(id) {
 			if record.Name == c.ServiceName && record.Protocol == 6 {
 				ref := service.ServiceRef{Provider: id, Name: record.Name, Action: c.Action, Class: c.Consequence, Protocol: record.Protocol, Port: record.Port}
 				decision, err := view.Authorize(view.Local().Device, ref, uint64(time.Now().Unix()))
 				if err != nil {
 					return nil, err
 				}
-				return s.call(r.Context(), decision, c)
+				return s.call(r.Context(), lifetime, decision, c)
 			}
 		}
 	}
@@ -289,7 +287,7 @@ func (c Call) valid() bool {
 	return false
 }
 
-func (s *Server) call(ctx context.Context, decision service.VerifiedService, c Call) (Response, error) {
+func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedService, c Call) (Response, error) {
 	ref := decision.Ref
 	var zero Response
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -298,7 +296,7 @@ func (s *Server) call(ctx context.Context, decision service.VerifiedService, c C
 	tr := &http.Transport{ForceAttemptHTTP2: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
 		DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			conn, current, err := s.engine.Dial(ctx, ref)
-			if err == nil && current != decision {
+			if err == nil && (lifetime.Err() != nil || !current.SameAuthority(decision)) {
 				conn.Close()
 				return nil, denied
 			}
@@ -333,7 +331,11 @@ func (s *Server) call(ctx context.Context, decision service.VerifiedService, c C
 	if len(body) > maxBody {
 		return zero, w.Fail(w.LIMIT, "response")
 	}
-	if current, err := s.engine.Verify(ref); err != nil || current != decision {
+	current, err := s.engine.Verify(ref)
+	if err != nil {
+		return zero, err
+	}
+	if lifetime.Err() != nil || !current.SameAuthority(decision) {
 		return zero, denied
 	}
 	return Response{resp.StatusCode, resp.Header, body}, nil
