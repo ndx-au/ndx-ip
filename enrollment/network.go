@@ -290,6 +290,14 @@ func (n *Network) Grant(client, provider w.Token, now uint64) error {
 
 // AddService registers another bounded read endpoint on a provider.
 func (n *Network) AddService(provider, name w.Token, port w.Port, now uint64) error {
+	return n.AddServiceSpec(provider, name, port, w.Verbs{"read"}, 1, now)
+}
+
+// AddServiceSpec registers a TCP endpoint with the given actions and consequence class.
+func (n *Network) AddServiceSpec(provider, name w.Token, port w.Port, actions w.Verbs, class w.Class, now uint64) error {
+	if port == 0 || len(actions) == 0 || (class != 1 && class != 2) {
+		return invalid
+	}
 	for j := range n.Nodes {
 		v := &n.Nodes[j]
 		if v.Label != provider {
@@ -309,7 +317,7 @@ func (n *Network) AddService(provider, name w.Token, port w.Port, now uint64) er
 			}
 		}
 		i := issuer{now, n.End, nil}
-		raw, _ := i.sign(v.Seed, 35, 1, w.ServiceRecord{Node: i.id(v.Node), Name: name, Protocol: 6, Port: port, Actions: w.Verbs{"read"}, Class: 1})
+		raw, _ := i.sign(v.Seed, 35, 1, w.ServiceRecord{Node: i.id(v.Node), Name: name, Protocol: 6, Port: port, Actions: actions, Class: class})
 		if i.err != nil {
 			return i.err
 		}
@@ -320,6 +328,14 @@ func (n *Network) AddService(provider, name w.Token, port w.Port, now uint64) er
 }
 
 func (n *Network) GrantService(client, provider, name w.Token, now uint64) error {
+	return n.GrantServiceSpec(client, provider, name, w.Verbs{"read"}, 1, now)
+}
+
+// GrantServiceSpec grants a subset of the service actions at its declared class.
+func (n *Network) GrantServiceSpec(client, provider, name w.Token, actions w.Verbs, class w.Class, now uint64) error {
+	if len(actions) == 0 || (class != 1 && class != 2) {
+		return invalid
+	}
 	var a, b Node
 	for _, v := range n.Nodes {
 		if v.Label == client {
@@ -349,6 +365,14 @@ func (n *Network) GrantService(client, provider, name w.Token, now uint64) error
 			return invalid
 		}
 		if s.Name == name {
+			if s.Port == 0 || s.Class != class {
+				return invalid
+			}
+			for _, action := range actions {
+				if !slices.Contains(s.Actions, action) {
+					return invalid
+				}
+			}
 			service = r.Body.ID()
 			break
 		}
@@ -370,7 +394,7 @@ func (n *Network) GrantService(client, provider, name w.Token, now uint64) error
 			return w.Fail(w.COLLISION, "grant")
 		}
 	}
-	limits := w.Scope{Audience: target, Resource: capability.Resource(n.Pin.Network, target, name), Actions: w.Verbs{"read"}, Consequence: 1, Locality: 1}
+	limits := w.Scope{Audience: target, Resource: capability.Resource(n.Pin.Network, target, name), Actions: actions, Consequence: class, Locality: 1}
 	if a.Site != b.Site {
 		limits.Locality = 2
 	}

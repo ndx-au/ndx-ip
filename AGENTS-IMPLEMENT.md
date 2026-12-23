@@ -72,6 +72,7 @@ engine, err := transport.Open(transport.Config{
   - `verified.Peer.Incarnation`, `verified.Peer.SPKI`, `verified.Peer.Address`
   - `verified.Capability`, `verified.Grant`, `verified.Network`, `verified.Generation`, `verified.Expires`
 - **Critical:** `Engine` binds `verified.Capability` into the TLS SNI (`%x.%x.ndx.internal`) and verifies the exact peer SPKI. However, your HTTP handler MUST STILL enforce the expected HTTP method, path, JSON body schema, and application-level authorization!
+- **Generic byte-transparent TCP streams (`DialStream` / `ListenStream`):** For non-HTTP TCP wire protocols (PostgreSQL, Valkey, NATS, etc.), use `engine.DialStream(ctx, ref)` and `engine.ListenStream(ref)` (`ref.Protocol == 6`). These negotiate ALPN `transport.StreamALPN` (`"ndx-stream-v1"`) with strict cross-ALPN isolation from `"h2"`, while enforcing the identical WireGuard, hybrid PQ TLS 1.3, capability SNI, and live revocation teardown guarantees. Use `enrollment.Network.AddServiceSpec` and `GrantServiceSpec` to issue custom non-`"read"` stream services (e.g., `name: "postgres"`, `port: 5432`, `actions: {"connect"}`, `class: 1`).
 
 ### Pattern B: Supporting Custom C2 Write Services (Beyond `enrollment.Network.AddService`)
 

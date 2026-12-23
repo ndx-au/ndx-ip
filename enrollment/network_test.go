@@ -132,3 +132,64 @@ func TestPersistentQuarantine(t *testing.T) {
 		t.Fatal("quarantine lost on restart")
 	}
 }
+
+func TestServiceSpec(t *testing.T) {
+	const now = 1800000000
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := Init(now)
+	check(err)
+	for _, label := range []w.Token{"client", "provider"} {
+		_, err := n.Enroll("default", label, now)
+		check(err)
+	}
+	actions := w.Verbs{"connect", "invoke"}
+	reject := func(err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("invalid service specification accepted")
+		}
+	}
+	reject(n.AddServiceSpec("provider", "jobs", 0, actions, 2, now))
+	reject(n.AddServiceSpec("provider", "jobs", 8443, nil, 2, now))
+	for _, class := range []w.Class{0, 3} {
+		reject(n.AddServiceSpec("provider", "jobs", 8443, actions, class, now))
+	}
+	check(n.AddServiceSpec("provider", "jobs", 8443, actions, 2, now))
+	reject(n.AddServiceSpec("provider", "other", 8443, actions, 2, now))
+	reject(n.AddServiceSpec("provider", "jobs", 8444, actions, 2, now))
+	grant := func(name w.Token, verbs w.Verbs, class w.Class) error {
+		return n.GrantServiceSpec("client", "provider", name, verbs, class, now)
+	}
+	reject(grant("missing", actions, 2))
+	reject(grant("jobs", nil, 2))
+	reject(grant("jobs", w.Verbs{"connect", "write"}, 2))
+	for _, class := range []w.Class{0, 1, 3} {
+		reject(grant("jobs", actions, class))
+	}
+	reject(grant("inventory", w.Verbs{"read"}, 2))
+	if len(n.Nodes[1].AdditionalServices) != 1 || len(n.Grants) != 0 {
+		t.Fatal("rejected request mutated enrollment")
+	}
+	subset := w.Verbs{"invoke"}
+	check(grant("jobs", subset, 2))
+	reject(grant("jobs", subset, 2))
+	g := n.Grants[0]
+	record, err := w.Parse(g.Grant)
+	check(err)
+	capRecord, err := w.Parse(g.Capability)
+	check(err)
+	for _, scope := range []w.Scope{record.Body.Fields.(w.ServiceGrant).Limits, capRecord.Body.Fields.(w.IPCapability).Base.Limits} {
+		if scope.Consequence != 2 || !slices.Equal(scope.Actions, subset) {
+			t.Fatal("incorrect signed scope", scope)
+		}
+	}
+	pin := n.Pin
+	bundle, err := n.Build(now)
+	check(err)
+	check(Verify(&pin, bundle, now))
+}

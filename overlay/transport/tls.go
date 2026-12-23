@@ -18,6 +18,12 @@ import (
 	"github.com/ndx-au/ndx-ip/overlay/service"
 )
 
+const (
+	http2ALPN = "h2"
+	// StreamALPN identifies byte-transparent TCP services over mutual TLS.
+	StreamALPN = "ndx-stream-v1"
+)
+
 func certificate(seed []byte, local service.PeerIdentity) (tls.Certificate, error) {
 	if len(seed) != ed25519.SeedSize {
 		return tls.Certificate{}, w.Fail(w.TRUST, "TLS seed")
@@ -54,19 +60,19 @@ func hybrid(cs tls.ConnectionState) error {
 	return nil
 }
 
-func config(cert tls.Certificate, peer service.PeerIdentity, server bool) *tls.Config {
+func config(cert tls.Certificate, peer service.PeerIdentity, server bool, alpn string) *tls.Config {
 	c := &tls.Config{
 		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
 		CurvePreferences:       []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024},
-		SessionTicketsDisabled: true, NextProtos: []string{"h2"},
+		SessionTicketsDisabled: true, NextProtos: []string{alpn},
 		// The signed device record is the trust anchor for both directions.
 		InsecureSkipVerify: !server,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if err := hybrid(cs); err != nil {
 				return err
 			}
-			if len(cs.PeerCertificates) != 1 || cs.NegotiatedProtocol != "h2" {
-				return w.Fail(w.POLICY, "mutual TLS and HTTP/2 required")
+			if len(cs.PeerCertificates) != 1 || cs.NegotiatedProtocol != alpn {
+				return w.Fail(w.POLICY, "mutual TLS and ALPN "+alpn+" required")
 			}
 			return match(cs.PeerCertificates[0], peer)
 		},

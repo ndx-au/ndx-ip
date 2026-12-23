@@ -253,7 +253,7 @@ func (c *tracked) Close() error {
 	return c.Conn.Close()
 }
 
-func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedService, server bool) (net.Conn, error) {
+func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedService, server bool, alpn string) (net.Conn, error) {
 	e.mu.Lock()
 	if e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil {
 		e.mu.Unlock()
@@ -263,7 +263,7 @@ func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedSer
 	c := &tracked{raw, e}
 	e.sessions[c] = v.Peer.Device
 	e.mu.Unlock()
-	cfg := config(e.cert, v.Peer, server)
+	cfg := config(e.cert, v.Peer, server, alpn)
 	// Bind the exact approved capability to the TLS transcript.
 	name := fmt.Sprintf("%x.%x.ndx.internal", v.Capability[:16], v.Capability[16:])
 	if server {
@@ -293,6 +293,18 @@ func (e *Engine) secure(ctx context.Context, raw net.Conn, v service.VerifiedSer
 }
 
 func (e *Engine) Dial(ctx context.Context, ref service.ServiceRef) (net.Conn, service.VerifiedService, error) {
+	return e.dial(ctx, ref, http2ALPN)
+}
+
+// DialStream opens a byte-transparent TCP stream to an authorized service.
+func (e *Engine) DialStream(ctx context.Context, ref service.ServiceRef) (net.Conn, service.VerifiedService, error) {
+	if ref.Protocol != 6 {
+		return nil, service.VerifiedService{}, w.Fail(w.DENIED, "TCP required")
+	}
+	return e.dial(ctx, ref, StreamALPN)
+}
+
+func (e *Engine) dial(ctx context.Context, ref service.ServiceRef, alpn string) (net.Conn, service.VerifiedService, error) {
 	v, err := e.Verify(ref)
 	if err != nil {
 		return nil, service.VerifiedService{}, err
@@ -301,7 +313,7 @@ func (e *Engine) Dial(ctx context.Context, ref service.ServiceRef) (net.Conn, se
 	if err != nil {
 		return nil, service.VerifiedService{}, err
 	}
-	stream, err := e.secure(ctx, raw, v, false)
+	stream, err := e.secure(ctx, raw, v, false, alpn)
 	if err != nil {
 		return nil, service.VerifiedService{}, err
 	}
@@ -312,9 +324,22 @@ type listener struct {
 	net.Listener
 	engine *Engine
 	ref    service.ServiceRef
+	alpn   string
 }
 
 func (e *Engine) Listen(ref service.ServiceRef) (service.Listener, error) {
+	return e.listen(ref, http2ALPN)
+}
+
+// ListenStream accepts byte-transparent TCP streams from authorized peers.
+func (e *Engine) ListenStream(ref service.ServiceRef) (service.Listener, error) {
+	if ref.Protocol != 6 {
+		return nil, w.Fail(w.DENIED, "TCP required")
+	}
+	return e.listen(ref, StreamALPN)
+}
+
+func (e *Engine) listen(ref service.ServiceRef, alpn string) (service.Listener, error) {
 	t := e.Snapshot()
 	if t == nil {
 		return nil, unavailable
@@ -325,7 +350,7 @@ func (e *Engine) Listen(ref service.ServiceRef) (service.Listener, error) {
 			if err != nil {
 				return nil, err
 			}
-			return &listener{l, e, ref}, nil
+			return &listener{l, e, ref, alpn}, nil
 		}
 	}
 	return nil, w.Fail(w.DENIED, "listener")
@@ -345,7 +370,7 @@ func (l *listener) AcceptVerified() (net.Conn, service.VerifiedService, error) {
 		if t != nil {
 			v, err := t.Incoming(raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(), l.ref, now())
 			if err == nil {
-				stream, err := l.engine.secure(context.Background(), raw, v, true)
+				stream, err := l.engine.secure(context.Background(), raw, v, true, l.alpn)
 				if err == nil {
 					return stream, v, nil
 				}

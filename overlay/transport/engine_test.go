@@ -3,8 +3,12 @@
 package transport
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
+	"io"
+	"net"
 	"net/netip"
 	"os"
 	"testing"
@@ -62,7 +66,9 @@ func TestModeZeroEnforcement(t *testing.T) {
 	t.Run("scope", func(t *testing.T) {
 		v, err := client.Verify(ref)
 		check(t, err)
-		if v.Peer != server.local.PeerIdentity || v.Capability == (w.ID{}) || v.Grant == (w.ID{}) {
+		if v.Peer != server.local.PeerIdentity ||
+			v.Capability == (w.ID{}) ||
+			v.Grant == (w.ID{}) {
 			t.Fatal("decision")
 		}
 		for i := 0; i < 6; i++ {
@@ -198,4 +204,147 @@ func TestModeZeroEnforcement(t *testing.T) {
 			t.Fatal("retained peer")
 		}
 	})
+}
+
+func TestStreamOverlay(t *testing.T) {
+	start := now() - 10
+	n, err := enrollment.Init(start)
+	check(t, err)
+	var ids []w.ID
+	for _, label := range []w.Token{"client", "provider", "outsider"} {
+		id, err := n.Enroll("default", label, start)
+		check(t, err)
+		ids = append(ids, w.ID(id))
+	}
+	actions := w.Verbs{"connect"}
+	check(t, n.AddServiceSpec("provider", "postgres", 5432, actions, 1, start))
+	check(t, n.GrantServiceSpec("client", "provider", "postgres", actions, 1, start))
+	check(t, n.Grant("client", "provider", start))
+	bundle, err := n.Build(start)
+	check(t, err)
+	open := func(i int, peer w.ID, bind *LocalBind) *Engine {
+		node := n.Nodes[i]
+		e, err := Open(Config{Device: ids[i], WG: node.WG, TLS: node.TLS, Pin: n.Pin, Bind: bind, Endpoints: map[w.ID]netip.AddrPort{peer: bind.Endpoint()}}, bundle)
+		check(t, err)
+		t.Cleanup(func() { e.Close() })
+		return e
+	}
+	a, b, err := os.Pipe()
+	check(t, err)
+	c, d, err := os.Pipe()
+	check(t, err)
+	client := open(0, ids[1], PipeBind(a, d))
+	server := open(1, ids[0], PipeBind(c, b))
+	r, writer, err := os.Pipe()
+	check(t, err)
+	outsider := open(2, ids[1], PipeBind(r, writer))
+	ref := service.ServiceRef{Provider: ids[1], Name: "postgres", Port: 5432, Protocol: 6, Action: "connect", Class: 1}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, _, err = outsider.DialStream(ctx, ref)
+	requireCode(t, err, w.DENIED)
+	reverse := ref
+	reverse.Provider = ids[0]
+	_, _, err = server.DialStream(ctx, reverse)
+	requireCode(t, err, w.DENIED)
+	udp := ref
+	udp.Protocol = 17
+	_, _, err = client.DialStream(ctx, udp)
+	requireCode(t, err, w.DENIED)
+	_, err = server.ListenStream(udp)
+	requireCode(t, err, w.DENIED)
+
+	type result struct {
+		conn     net.Conn
+		verified service.VerifiedService
+		err      error
+	}
+	accept := func(l service.Listener) <-chan result {
+		done := make(chan result, 1)
+		go func() {
+			conn, v, err := l.AcceptVerified()
+			done <- result{conn, v, err}
+		}()
+		return done
+	}
+	httpRef := service.ServiceRef{Provider: ids[1], Name: "inventory", Port: 443, Protocol: 6, Action: "read", Class: 1}
+	httpListener, err := server.Listen(httpRef)
+	check(t, err)
+	defer httpListener.Close()
+	rejected := accept(httpListener)
+	_, _, err = client.DialStream(ctx, httpRef)
+	requireCode(t, err, w.POLICY)
+	check(t, ctx.Err())
+	httpListener.Close()
+	if res := <-rejected; res.err == nil {
+		t.Fatal("HTTP listener accepted stream")
+	}
+
+	l, err := server.ListenStream(ref)
+	check(t, err)
+	defer l.Close()
+	accepted := accept(l)
+	_, _, err = client.Dial(ctx, ref)
+	requireCode(t, err, w.POLICY)
+	check(t, ctx.Err())
+	conn, v, err := client.DialStream(ctx, ref)
+	check(t, err)
+	defer conn.Close()
+	var peer result
+	select {
+	case peer = <-accepted:
+		check(t, peer.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	defer peer.conn.Close()
+	if v.Peer.Device != ids[1] || peer.verified.Peer.Device != ids[0] ||
+		v.Capability == (w.ID{}) || peer.verified.Capability != v.Capability ||
+		v.Grant == (w.ID{}) || peer.verified.Grant != v.Grant {
+		t.Fatal("invalid service binding")
+	}
+	deadline, _ := ctx.Deadline()
+	for _, side := range []net.Conn{conn, peer.conn} {
+		check(t, side.SetDeadline(deadline))
+		cs := side.(*tls.Conn).ConnectionState()
+		if cs.NegotiatedProtocol != StreamALPN || cs.CurveID != tls.X25519MLKEM768 || cs.Version != tls.VersionTLS13 || cs.DidResume {
+			t.Fatalf("unexpected TLS negotiation: %q %v version %x resumed %v", cs.NegotiatedProtocol, cs.CurveID, cs.Version, cs.DidResume)
+		}
+	}
+	exchange := func(src, dst net.Conn, data []byte) {
+		t.Helper()
+		_, err := src.Write(data)
+		check(t, err)
+		got := make([]byte, len(data))
+		_, err = io.ReadFull(dst, got)
+		check(t, err)
+		if !bytes.Equal(got, data) {
+			t.Fatal("stream bytes changed")
+		}
+	}
+	exchange(conn, peer.conn, []byte{0, 0xff, 1, 13, 10, 0})
+	exchange(peer.conn, conn, []byte{0x80, 0, 2, 0xfe})
+
+	check(t, n.Revoke(ids[1]))
+	next, err := n.Build(start + 1)
+	check(t, err)
+	check(t, client.ApplyBundle(next))
+	if client.Snapshot().Generation() != v.Generation+1 {
+		t.Fatal("wrong replacement generation")
+	}
+	closed := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		closed <- err
+	}()
+	select {
+	case err := <-closed:
+		if err == nil {
+			t.Fatal("read succeeded after revocation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stream remained open after revocation")
+	}
+	_, _, err = client.DialStream(ctx, ref)
+	requireCode(t, err, w.REVOKED)
 }

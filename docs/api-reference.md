@@ -112,6 +112,7 @@ type Overlay interface {
 ```
 
 Both `*transport.Engine` (embedded mode) and `*broker.Client` (out-of-process broker mode) satisfy `service.Overlay`.
+For raw byte-transparent TCP protocols (such as PostgreSQL via `ndx-pg`), `*transport.Engine` also exposes `DialStream` and `ListenStream` using ALPN `transport.StreamALPN` (`ndx-stream-v1`) with strict isolation from HTTP/2 (`h2`).
 
 ## CLI command summary
 

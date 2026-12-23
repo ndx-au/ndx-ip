@@ -69,7 +69,7 @@ func TestHybridOnly(t *testing.T) {
 			case "wrong-device":
 				expected.Device = client.Device
 			}
-			cc := config(a, expected, false)
+			cc := config(a, expected, false, http2ALPN)
 			if test == "classical" {
 				cc.CurvePreferences = []tls.CurveID{tls.X25519}
 			}
@@ -77,7 +77,7 @@ func TestHybridOnly(t *testing.T) {
 				cc.CurvePreferences = []tls.CurveID{tls.SecP384r1MLKEM1024}
 			}
 			done := make(chan error, 1)
-			go func() { _, err := handshake(ctx, left, config(b, client, true), true); done <- err }()
+			go func() { _, err := handshake(ctx, left, config(b, client, true, http2ALPN), true); done <- err }()
 			stream, err := handshake(ctx, right, cc, false)
 			other := <-done
 			if test == "p384-hybrid" {
