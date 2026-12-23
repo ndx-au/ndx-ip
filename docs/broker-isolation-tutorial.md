@@ -82,7 +82,9 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
 <!-- ndx-ste-mode: description -->
 
 `ndx-netd` saves updated trust pins back into `device.json` atomically before activating a new view.
-If the Mode 1 or Mode 2 stream terminates, `ndx-netd` exits fail-closed so a process supervisor restarts it with a fresh view.
+On transient Mode 1 or Mode 2 stream disconnects, `ndx-netd` reconnects with bounded backoff and its persisted `minimum_generation` floor while expired views fail closed.
+On permanent trust, revocation, rollback, or quarantine failures, `ndx-netd` stops immediately.
+Optional `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, and `RelayPeers` fields enable `ndx-relay` `HybridBind` traversal with automatic handle updates from authenticated `PeerView` streams.
 
 ## Step 2: Call services from Go with broker.Client
 

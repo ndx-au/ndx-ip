@@ -187,6 +187,9 @@ func Follow(ctx context.Context, client *http.Client, url string, apply func([][
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		return w.Fail(w.TRUST, "directory stream authorization")
+	}
 	if resp.StatusCode != 200 || resp.ProtoMajor != 2 || resp.TLS == nil || consensus.Hybrid(*resp.TLS) != nil {
 		return malformed
 	}

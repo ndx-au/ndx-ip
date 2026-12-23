@@ -37,6 +37,15 @@ type HybridBind struct {
 
 var _ conn.Bind = (*HybridBind)(nil)
 
+// NewDefaultHybridBind uses the platform UDP bind only when direct paths are enabled.
+func NewDefaultHybridBind(client *Client, directUDP bool, peers []PeerPath) (*HybridBind, error) {
+	var direct conn.Bind
+	if directUDP {
+		direct = conn.NewDefaultBind()
+	}
+	return NewHybridBind(client, direct, peers)
+}
+
 func NewHybridBind(client *Client, direct conn.Bind, peers []PeerPath) (*HybridBind, error) {
 	b := &HybridBind{Client: client, Direct: direct, peers: map[netip.AddrPort]*path{}}
 	for _, p := range peers {
