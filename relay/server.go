@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -174,10 +175,19 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	e = s.valid(p, unix())
 	if e == nil && !s.closed {
-		for {
-			rand.Read(p.handle[:])
-			if p.handle != (w.Nonce{}) && s.sessions[p.handle] == nil {
+		// Transfer the scoped handle only for a live, authenticated renewal.
+		for _, old := range s.sessions {
+			if old.fields.Device == g.Device && bytes.Equal(old.fields.PoP.Data, g.PoP.Data) && old.grant.Body.End < p.grant.Body.End && s.valid(old, unix()) == nil {
+				p.handle = old.handle
+				p.second, p.packets = old.second, old.packets
+				old.draining = true
 				break
+			}
+		}
+		for p.handle == (w.Nonce{}) {
+			rand.Read(p.handle[:])
+			if s.sessions[p.handle] != nil {
+				p.handle = w.Nonce{}
 			}
 		}
 		s.sessions[p.handle] = p
@@ -189,7 +199,13 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	defer func() { s.mu.Lock(); delete(s.sessions, p.handle); s.mu.Unlock() }()
+	defer func() {
+		s.mu.Lock()
+		if s.sessions[p.handle] == p {
+			delete(s.sessions, p.handle)
+		}
+		s.mu.Unlock()
+	}()
 	ctx, cancel = context.WithDeadline(r.Context(), time.Unix(int64(raw[0].Body.End), 0))
 	defer cancel()
 	if write(ctx, c, control(3, p.handle, raw[0].Body.End, uint64(2048), uint64(4096))) != nil {
@@ -213,7 +229,8 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 				valid := f.Type == 6
 				if f.Type == 4 {
 					sender := s.sessions[f.Handle]
-					valid = sender != nil && s.valid(sender, unix()) == nil && s.valid(p, unix()) == nil
+					// A renewed sender may retain its handle with a narrower peer list.
+					valid = sender != nil && s.valid(sender, unix()) == nil && s.valid(p, unix()) == nil && allowedPair(sender, p)
 				}
 				s.mu.Unlock()
 				if !valid {
@@ -267,7 +284,7 @@ func (s *Server) forward(src *session, f w.RelayFrame) {
 		return
 	}
 	dst := s.sessions[f.Handle]
-	if dst == nil || s.valid(dst, now) != nil || !slices.Contains(src.fields.Peers, dst.fields.Device) || !slices.Contains(dst.fields.Peers, src.fields.Device) {
+	if dst == nil || s.valid(dst, now) != nil || !allowedPair(src, dst) {
 		return
 	}
 	f.Handle = src.handle
@@ -275,4 +292,8 @@ func (s *Server) forward(src *session, f w.RelayFrame) {
 	case dst.queue <- f:
 	default:
 	}
+}
+
+func allowedPair(src, dst *session) bool {
+	return slices.Contains(src.fields.Peers, dst.fields.Device) && slices.Contains(dst.fields.Peers, src.fields.Device)
 }

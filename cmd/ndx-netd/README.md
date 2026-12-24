@@ -34,7 +34,7 @@ The daemon saves the updated trust pin in the same file before activation.
 | `Pin` | JSON representation of the independent `enrollment.Pin` |
 | `Endpoints` | Map from peer `ndi:` identifiers to numeric UDP addresses with ports |
 | `Port` | Local UDP port, or zero for automatic selection |
-| `Stream` | HTTPS URL for `/v3/stream` in Mode 1 or Mode 2 |
+| `Streams` | Required nonempty array of HTTPS URLs for `/v3/stream` in Mode 1 or Mode 2 |
 | `CA`, `Cert`, `Key` | Paths to the trusted CA, client certificate and private key in PEM format for the directory |
 | `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, `RelayPeers` | Optional `ndx-relay` WSS and `HybridBind` fields for NAT traversal |
 
@@ -60,7 +60,14 @@ ndx-netd serve --socket /run/ndx/ip.sock --uid 1001 \
 The daemon waits for the first authenticated view and applies each update to the active engine.
 On transient `/v3/stream` disconnects, the daemon reconnects with exponential backoff and its current `minimum_generation` floor while expired views fail closed.
 On permanent trust, revocation, rollback, or quarantine errors, the daemon exits immediately.
-When `RelayURL` is set, the daemon rotates short-lived grants from `RelayGrantFile` and refreshes peer relay handles from authenticated `PeerView` updates.
+When `RelayURL` is set, supply a fresh signed grant by atomically replacing
+`RelayGrantFile` before two thirds of the current lifetime elapses. The daemon
+rereads the file for renewal and refreshes peer handles from authenticated
+`PeerView` updates. An unchanged file cannot extend authorization.
+
+Online mode rotates through `Streams` on disconnect or 50 seconds without a
+complete update. Keep the persisted pin across restarts. The local broker
+exposes lifecycle metadata at `GET /broker/v1/diagnostics`.
 
 ## Call a service
 

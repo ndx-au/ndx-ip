@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -157,7 +158,22 @@ func setup(t *testing.T, tcp bool) *fixture {
 }
 func (f *fixture) client(t *testing.T, i int) *Client {
 	t.Helper()
-	c, e := NewClient(ClientConfig{URL: f.url, Pin: f.pin, Key: f.keys[i], Grant: func(context.Context) (w.Record, error) { return f.grants[i], nil }, DialContext: f.dial})
+	return f.connect(t, i, func(context.Context) (w.Record, error) { return f.grants[i], nil })
+}
+
+func (f *fixture) renewing(t *testing.T, i int) *Client {
+	t.Helper()
+	op, err := crypto.FromSeed(1, f.n.Sites[0].Seed)
+	must(t, err)
+	return f.connect(t, i, func(context.Context) (w.Record, error) {
+		now := unix()
+		return op.Sign(w.Body{Kind: 39, Suite: 1, Sequence: 1, Start: now, End: now + 3, Fields: f.grants[i].Body.Fields})
+	})
+}
+
+func (f *fixture) connect(t *testing.T, i int, grant func(context.Context) (w.Record, error)) *Client {
+	t.Helper()
+	c, e := NewClient(ClientConfig{URL: f.url, Pin: f.pin, Key: f.keys[i], Grant: grant, DialContext: f.dial})
 	must(t, e)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -284,11 +300,15 @@ func TestRelayForwarding(t *testing.T) {
 	})
 }
 func TestRelayOverlayEndToEnd(t *testing.T) {
-	for _, name := range []string{"pipe", "tcp", "failover"} {
-		tcp := name == "tcp"
+	for _, name := range []string{"pipe", "tcp", "failover", "renewal"} {
+		tcp := name == "tcp" || name == "renewal"
 		t.Run(name, func(t *testing.T) {
 			f := setup(t, tcp)
-			a, b := f.client(t, 0), f.client(t, 1)
+			connect := f.client
+			if name == "renewal" {
+				connect = f.renewing
+			}
+			a, b := connect(t, 0), connect(t, 1)
 			must(t, f.n.Grant("reader", "provider", unix()-1))
 			bundle, e := f.n.Build(unix() - 1)
 			must(t, e)
@@ -333,7 +353,9 @@ func TestRelayOverlayEndToEnd(t *testing.T) {
 			defer func() { httpServer.Close(); <-serverDone }()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
+			var dials atomic.Int32
 			ht := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{NextProtos: []string{"h2"}}, DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				dials.Add(1)
 				c, _, e := engines[0].Dial(ctx, ref)
 				if e == nil {
 					state := c.(*tls.Conn).ConnectionState()
@@ -356,6 +378,24 @@ func TestRelayOverlayEndToEnd(t *testing.T) {
 				t.Fatalf("HTTP/2 response: %s %d %q", resp.Proto, resp.StatusCode, body)
 			}
 
+			if name == "renewal" {
+				// Count overlay dials. The original h2 session must survive.
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					time.Sleep(150 * time.Millisecond)
+					res, err := (&http.Client{Transport: ht}).Do(req.Clone(ctx))
+					must(t, err)
+					data, err := io.ReadAll(res.Body)
+					res.Body.Close()
+					must(t, err)
+					if string(data) != "overlay HTTP/2 OK" {
+						t.Fatal("renewal interrupted traffic")
+					}
+				}
+				if a.Diagnostics().Renewals < 2 || b.Diagnostics().Renewals < 2 || dials.Load() != 1 {
+					t.Fatal(a.Diagnostics(), b.Diagnostics(), dials.Load())
+				}
+			}
 			if name == "failover" {
 				request := func() {
 					r, e := (&http.Client{Transport: ht}).Do(req.Clone(ctx))
@@ -770,4 +810,63 @@ func TestRotatedRelay(t *testing.T) {
 	}
 	f.srv.SetTrust(f.trust)
 	f.client(t, 0)
+}
+
+func TestManagedRenewal(t *testing.T) {
+	f := setup(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	c := f.renewing(t, 0)
+	peer := f.client(t, 1)
+	handle := c.Handle()
+	first := c.Diagnostics().GrantExpiresUnix
+	for c.Diagnostics().Renewals < 2 || unix() <= first {
+		select {
+		case <-ctx.Done():
+			t.Fatal(c.Diagnostics())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	d := (&HybridBind{Client: c}).Diagnostics()
+	if !d.Connected || d.GrantExpiresUnix <= first || handle != c.Handle() || d.LastError != "" {
+		t.Fatal(d)
+	}
+	must(t, peer.Send(ctx, handle, []byte("continued")))
+	h, p, err := c.Receive(ctx)
+	must(t, err)
+	if h != peer.Handle() || string(p) != "continued" {
+		t.Fatal("lost mapping")
+	}
+	f.trust.Denied = w.IDs{f.ids[0]}
+	f.srv.SetTrust(f.trust)
+	must(t, c.Close())
+	if c.Connect(ctx) == nil || c.Diagnostics().Connected {
+		t.Fatal("revoked reconnect")
+	}
+}
+
+func TestMismatchedRenewalExpires(t *testing.T) {
+	f := setup(t, false)
+	op, err := crypto.FromSeed(1, f.n.Sites[0].Seed)
+	must(t, err)
+	now := unix()
+	grant := sign(t, op, 39, now, now+2, f.grants[0].Body.Fields)
+	first := true
+	c, err := NewClient(ClientConfig{URL: f.url, Pin: f.pin, Key: f.keys[0], DialContext: f.dial, Grant: func(context.Context) (w.Record, error) {
+		if first {
+			first = false
+			return grant, nil
+		}
+		return f.grants[1], nil
+	}})
+	must(t, err)
+	must(t, c.Connect(t.Context()))
+	defer c.Close()
+	time.Sleep(time.Until(time.Unix(int64(grant.Body.End), 0)) + 100*time.Millisecond)
+	if d := c.Diagnostics(); d.Connected || d.Renewals != 0 || d.LastError == "" {
+		t.Fatal(d)
+	}
+	if c.Send(t.Context(), w.Nonce{1}, []byte("expired")) == nil {
+		t.Fatal("sent past expiry")
+	}
 }

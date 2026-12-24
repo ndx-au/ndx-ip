@@ -268,3 +268,5 @@ func (e *endpoint) DstToString() string { return e.String() }
 func (e *endpoint) DstToBytes() []byte  { return e.AddrPort.AppendTo(nil) }
 func (e *endpoint) DstIP() netip.Addr   { return e.Addr() }
 func (e *endpoint) SrcIP() netip.Addr   { return netip.Addr{} }
+
+func (b *HybridBind) Diagnostics() Diagnostics { return b.Client.Diagnostics() }

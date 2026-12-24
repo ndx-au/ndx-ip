@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -70,10 +71,14 @@ func Write(dst io.Writer, raw [][]byte) error {
 }
 
 type API struct {
-	Store   *state.Store
-	Writer  consensus.Writer
-	Viewers map[[32]byte]w.ID
-	Admins  map[[32]byte]bool
+	Mode       w.Mode
+	RaftID     uint64
+	Leader     func() uint64
+	CertExpiry func() int64
+	Store      *state.Store
+	Writer     consensus.Writer
+	Viewers    map[[32]byte]w.ID
+	Admins     map[[32]byte]bool
 }
 
 func (a *API) ServeHTTP(dst http.ResponseWriter, r *http.Request) {
@@ -85,6 +90,21 @@ func (a *API) ServeHTTP(dst http.ResponseWriter, r *http.Request) {
 	dst.Header().Set("Cache-Control", "no-store")
 	q := r.URL.Query()
 	switch r.Method + " " + r.URL.Path {
+	case "GET /v3/diagnostics":
+		if _, ok := a.Viewers[id]; !ok && !a.Admins[id] {
+			dst.WriteHeader(403)
+			return
+		}
+		var leader uint64
+		var expiry int64
+		if a.Leader != nil {
+			leader = a.Leader()
+		}
+		if a.CertExpiry != nil {
+			expiry = a.CertExpiry()
+		}
+		dst.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(dst).Encode(map[string]any{"mode": a.Mode, "generation": a.Store.Generation(), "raft_id": a.RaftID, "raft_leader": leader, "admin_count": len(a.Admins), "viewer_count": len(a.Viewers), "cert_not_after_unix": expiry})
 	case "POST /v3/records", "POST /v3/rollback":
 		if !a.Admins[id] {
 			dst.WriteHeader(403)
@@ -190,7 +210,10 @@ func Follow(ctx context.Context, client *http.Client, url string, apply func([][
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
 		return w.Fail(w.TRUST, "directory stream authorization")
 	}
-	if resp.StatusCode != 200 || resp.ProtoMajor != 2 || resp.TLS == nil || consensus.Hybrid(*resp.TLS) != nil {
+	if resp.ProtoMajor != 2 || resp.TLS == nil || consensus.Hybrid(*resp.TLS) != nil {
+		return w.Fail(w.TRUST, "directory stream TLS")
+	}
+	if resp.StatusCode != 200 {
 		return malformed
 	}
 	for {
