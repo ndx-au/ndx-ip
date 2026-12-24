@@ -6,7 +6,7 @@ tags: [ndx-ip, documentation, notebooklm, post-quantum, wireguard]
 status: stable
 generated:
   by: "process:bundle_docs"
-  at: "2026-12-23T05:34:20Z"
+  at: "2026-12-24T04:57:12Z"
 sources:
   - id: index
     resource: ../docs/index.md
@@ -553,6 +553,7 @@ The relay provides two outer layers of defense:
 - Inner transport: WireGuard encryption plus end-to-end hybrid post-quantum TLS 1.3 between the peers.
 
 Each client authenticates with a short-lived signed `RelayGrant` (maximum lifetime 60 seconds) and a `RelayProof` bound to the TLS exporter (`EXPORTER-NDX-v3-RelayProof`) and server challenge.
+`relay.Client` renews `RelayGrant` proactively before expiry while preserving the 60-second maximum lifetime and keeping the active session handle for the same device and proof key.
 The relay stores routing handles in memory only and writes zero packets to disk.
 
 ### Step 1: Start ndx-relay
@@ -746,6 +747,9 @@ mkdir -m 0700 /var/lib/ndx-ipd
 
 Omit `--dns-listen` when you do not need a local DNS listener.
 Every HTTP/2 connection to `ndx-ipd` requires mutual TLS 1.3 with `X25519MLKEM768` or `SecP384r1MLKEM1024`.
+`ndx-ipd` validates bootstrap roles and signing identity before opening durable storage.
+Server, client, and voter TLS certificates reload atomically on new handshakes via `ReloadingTLS` while preserving the provisioned SPKI.
+Authorized callers query `GET /v3/diagnostics` for directory lifecycle metadata.
 
 ### Step 3: Run a Mode 2 three-node Raft cluster
 
@@ -817,6 +821,8 @@ func followDirectory(
 
 For renewals within the same generation (`PeerView` refresh without graph changes), `Engine.ApplyView` preserves existing connections.
 When a generation advances (such as a peer revocation), `ApplyView` persists the new trust pin, drops obsolete sessions, and activates the replacement peer table.
+For multi-endpoint Mode 2 failover, wrap `snapshot.Follow` with `snapshot.Supervisor` using a fixed `Streams` list, a persisted `MinimumGeneration` floor, and 50-second stall detection.
+Terminal trust, revocation, rollback, or quarantine errors stop the supervisor without retry.
 
 ### Step 5: Publish updates and forward-only rollbacks
 
@@ -904,7 +910,7 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
   --bundle /var/lib/ndx-netd/bundle-1.ndx
 ```
 
-4. For Mode 1 or Mode 2, add `Stream`, `CA`, `Cert`, and `Key` fields to `device.json` and omit `--bundle`:
+4. For Mode 1 or Mode 2, add `Streams` (a nonempty array of HTTPS `/v3/stream` URLs), `CA`, `Cert`, and `Key` fields to `device.json` and omit `--bundle`:
 
 ```sh
 ./bin/ndx-netd serve \
@@ -916,9 +922,11 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
 <!-- ndx-ste-mode: description -->
 
 `ndx-netd` saves updated trust pins back into `device.json` atomically before activating a new view.
-On transient Mode 1 or Mode 2 stream disconnects, `ndx-netd` reconnects with bounded backoff and its persisted `minimum_generation` floor while expired views fail closed.
+Online mode uses `snapshot.Supervisor` to rotate across `Streams` on disconnect or after 50 seconds without a complete update, enforcing the persisted `minimum_generation` floor while expired views fail closed.
+Note: `Streams` replaces the removed singular `Stream` field.
 On permanent trust, revocation, rollback, or quarantine failures, `ndx-netd` stops immediately.
-Optional `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, and `RelayPeers` fields enable `ndx-relay` `HybridBind` traversal with automatic handle updates from authenticated `PeerView` streams.
+Directory client TLS certificates reload atomically on new handshakes while preserving the provisioned SPKI.
+Optional `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, and `RelayPeers` fields enable `ndx-relay` `HybridBind` traversal with proactive `RelayGrant` renewal (within the 60-second limit), session handle continuity, and automatic handle updates from authenticated `PeerView` streams.
 
 ### Step 2: Call services from Go with broker.Client
 
@@ -1014,6 +1022,7 @@ Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the 
 | Method and path | Purpose |
 |---|---|
 | `GET /broker/v1/identity` | Returns public `ndi:` ID, incarnation, generation, peer count, and a fresh `Ndx-Request-Id` header |
+| `GET /broker/v1/diagnostics` | Returns local lifecycle metadata for directory stream failover, generation, and relay renewal |
 | `GET /broker/v1/resolve?name=<fqdn>` | Resolves a viewer-scoped name and returns services and stale status |
 | `POST /broker/v1/verify` | Tests a `service.ServiceRef` (and optional base64 signed evidence) against the live view |
 | `POST /broker/v1/call` | Executes one authorized C1 read or C2 write over hybrid TLS 1.3 and WireGuard |
@@ -1150,9 +1159,9 @@ This reference documents the public Go packages, CBOR wire record kinds, determi
 | `overlay/resolver` | Local `<node>.<site>.ndx.internal` `Lookup` and `Discover` | Standard library only |
 | `overlay/service` | `Overlay`, `Listener`, `ServiceRef`, `PeerIdentity`, `VerifiedService` | Standard library only |
 | `overlay/transport` | Pure-Go `Engine`, packet filter, mandatory hybrid PQ TLS 1.3 | `golang.zx2c4.com/wireguard` (`gvisor/netstack`) |
-| `relay` | Encrypted WSS `Server`, `Client`, and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
-| `directory/*` | `bbolt` archive, `etcd/raft` Mode 2 consensus, `/v3/*` HTTP/2, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
-| `broker` | `AF_UNIX` `0600` with `SO_PEERCRED` (Linux/OpenBSD) and `LOCAL_PEERCRED` (FreeBSD) | Standard library only |
+| `relay` | Encrypted WSS `Server`, `Client` (proactive grant renewal), and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
+| `directory/*` | `bbolt` archive, `etcd/raft` Mode 2, `ReloadingTLS`, `snapshot.Supervisor`, `/v3/*`, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
+| `broker` | `AF_UNIX` `0600` (`SO_PEERCRED` / `LOCAL_PEERCRED`), `/broker/v1/diagnostics` | Standard library only |
 
 `core/*` packages never import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
 `overlay/*` packages never import `relay`, `directory/*`, or `cmd/*`.

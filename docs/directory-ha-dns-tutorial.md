@@ -73,6 +73,9 @@ mkdir -m 0700 /var/lib/ndx-ipd
 
 Omit `--dns-listen` when you do not need a local DNS listener.
 Every HTTP/2 connection to `ndx-ipd` requires mutual TLS 1.3 with `X25519MLKEM768` or `SecP384r1MLKEM1024`.
+`ndx-ipd` validates bootstrap roles and signing identity before opening durable storage.
+Server, client, and voter TLS certificates reload atomically on new handshakes via `ReloadingTLS` while preserving the provisioned SPKI.
+Authorized callers query `GET /v3/diagnostics` for directory lifecycle metadata.
 
 ## Step 3: Run a Mode 2 three-node Raft cluster
 
@@ -144,6 +147,8 @@ func followDirectory(
 
 For renewals within the same generation (`PeerView` refresh without graph changes), `Engine.ApplyView` preserves existing connections.
 When a generation advances (such as a peer revocation), `ApplyView` persists the new trust pin, drops obsolete sessions, and activates the replacement peer table.
+For multi-endpoint Mode 2 failover, wrap `snapshot.Follow` with `snapshot.Supervisor` using a fixed `Streams` list, a persisted `MinimumGeneration` floor, and 50-second stall detection.
+Terminal trust, revocation, rollback, or quarantine errors stop the supervisor without retry.
 
 ## Step 5: Publish updates and forward-only rollbacks
 

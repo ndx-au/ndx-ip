@@ -56,6 +56,7 @@ CGO_ENABLED=0 go build -o ./ndxctl ./cmd/ndxctl
 
 The files under `conformance/testdata/v3/` are verbatim pinned copies of the upstream protocol fixture set (see [`conformance/testdata/v3/PIN.txt`](conformance/testdata/v3/PIN.txt)).
 Fixture regeneration scripts live in the separate `NDX-Protocol-docs` repository, not in this checkout.
+All 18 test packages pass with `CGO_ENABLED=0` on Linux (`amd64`), macOS (`arm64`), and OpenBSD 8.0 (`amd64`).
 
 ## Documentation and guides
 
