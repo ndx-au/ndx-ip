@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,19 +21,24 @@ type ClientConfig struct {
 	URL string
 	Pin w.ID
 	Key crypto.KeyPair
-	// Grant must return a fresh, operator-signed grant on every reconnect.
+	// Grant is called on reconnect and in the background before expiry.
+	// Return a fresh operator-signed grant with a later expiry for renewal.
 	Grant func(context.Context) (w.Record, error)
 	// DialContext supports socket-free listeners without weakening TLS.
 	DialContext func(context.Context, string, string) (net.Conn, error)
 }
 type Client struct {
-	mu      sync.Mutex
-	cfg     ClientConfig
-	ws      *websocket.Conn
-	handle  w.Nonce
-	expires uint64
-	state   tls.ConnectionState
-	retry   time.Time
+	mu              sync.Mutex
+	cfg             ClientConfig
+	ws              *websocket.Conn
+	handle          w.Nonce
+	expires         uint64
+	state           tls.ConnectionState
+	retry           time.Time
+	stop            context.CancelFunc
+	renewals        uint64
+	lastError       string
+	device, network w.ID
 }
 
 func NewClient(c ClientConfig) (*Client, error) {
@@ -47,12 +53,30 @@ func NewClient(c ClientConfig) (*Client, error) {
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ws != nil {
+	if c.ws != nil && unix() < c.expires {
 		return nil
+	}
+	if c.ws != nil {
+		c.stop()
+		go c.ws.CloseNow()
+		c.ws = nil
+		c.handle = w.Nonce{}
 	}
 	if time.Now().Before(c.retry) {
 		return denied
 	}
+	if err := c.exchange(ctx, 0); err != nil {
+		c.lastError = "relay authentication failed"
+		return err
+	}
+	c.lastError = ""
+	life, cancel := context.WithCancel(context.Background())
+	c.stop = cancel
+	go c.renew(life, c.ws, c.expires)
+	return nil
+}
+
+func (c *Client) exchange(ctx context.Context, previous uint64) error {
 	cfg := TLSConfig()
 	cfg.InsecureSkipVerify = true // The provisioned SPKI is the trust anchor.
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -73,6 +97,14 @@ func (c *Client) Connect(ctx context.Context) error {
 	hc := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return denied }}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	grant, e := c.cfg.Grant(ctx)
+	if e != nil {
+		return e
+	}
+	g, valid := grant.Body.Fields.(w.RelayGrant)
+	if !valid || grant.Body.End <= previous || (c.device != (w.ID{}) && (g.Device != c.device || g.Network != c.network)) || g.Server != c.cfg.Pin || grant.Body.ValidAt(unix()) != nil || grant.Body.End-grant.Body.Start > 60 {
+		return denied
+	}
 	ws, resp, e := websocket.Dial(ctx, c.cfg.URL, &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{Subprotocol}, CompressionMode: websocket.CompressionDisabled})
 	if e != nil {
 		return e
@@ -99,15 +131,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		return denied
 	}
 	var challenge w.ID
-	if w.Decode(h[0], &challenge) != nil {
-		return denied
-	}
-	grant, e := c.cfg.Grant(ctx)
-	if e != nil {
-		return e
-	}
-	g, valid := grant.Body.Fields.(w.RelayGrant)
-	if !valid || g.Server != c.cfg.Pin || grant.Body.ValidAt(unix()) != nil || grant.Body.End-grant.Body.Start > 60 {
+	if len(h) != 3 || w.Decode(h[0], &challenge) != nil {
 		return denied
 	}
 	exp, e := exporter(resp.TLS)
@@ -130,9 +154,10 @@ func (c *Client) Connect(ctx context.Context) error {
 		return denied
 	}
 	var r []wRaw
-	if w.Decode(ready.Payload, &r) != nil || w.Decode(r[0], &c.handle) != nil || w.Decode(r[1], &c.expires) != nil || c.expires > grant.Body.End || c.expires <= unix() {
+	if w.Decode(ready.Payload, &r) != nil || len(r) != 4 || w.Decode(r[0], &c.handle) != nil || w.Decode(r[1], &c.expires) != nil || c.expires <= previous || c.expires > grant.Body.End || c.expires <= unix() {
 		return denied
 	}
+	c.device, c.network = g.Device, g.Network
 	c.ws = ws
 	c.state = *resp.TLS
 	ok = true
@@ -142,21 +167,28 @@ func (c *Client) Handle() w.Nonce               { c.mu.Lock(); defer c.mu.Unlock
 func (c *Client) TLSState() tls.ConnectionState { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
 func (c *Client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ws != nil {
-		c.ws.CloseNow()
-		c.ws = nil
+	ws := c.ws
+	if ws != nil {
+		c.stop()
 	}
+	c.ws = nil
 	c.handle = w.Nonce{}
+	c.expires = 0
+	c.mu.Unlock()
+	if ws != nil {
+		ws.CloseNow()
+	}
 	return nil
 }
 func (c *Client) drop(ws *websocket.Conn) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.ws == ws {
+		c.stop()
+		c.lastError = "relay disconnected"
 		c.ws = nil
 		c.handle = w.Nonce{}
 	}
+	c.mu.Unlock()
 	ws.CloseNow()
 }
 func (c *Client) Send(ctx context.Context, h w.Nonce, p []byte) error {
@@ -170,6 +202,12 @@ func (c *Client) Send(ctx context.Context, h w.Nonce, p []byte) error {
 	e := write(ctx, ws, w.RelayFrame{Type: 4, Handle: h, Payload: p})
 	if e != nil {
 		c.drop(ws)
+		c.mu.Lock()
+		replaced := c.ws != nil && c.ws != ws
+		c.mu.Unlock()
+		if replaced {
+			return c.Send(ctx, h, p)
+		}
 	}
 	return e
 }
@@ -210,6 +248,12 @@ func (c *Client) Receive(ctx context.Context) (w.Nonce, []byte, error) {
 			}
 			continue
 		}
+		c.mu.Lock()
+		current := ws == c.ws && unix() < c.expires
+		c.mu.Unlock()
+		if !current {
+			continue
+		}
 		switch f.Type {
 		case 4:
 			return f.Handle, f.Payload, nil
@@ -230,6 +274,74 @@ func (c *Client) Receive(ctx context.Context) (w.Nonce, []byte, error) {
 		default:
 			c.drop(ws)
 			return w.Nonce{}, nil, denied
+		}
+	}
+}
+
+type Diagnostics struct {
+	Connected                  bool
+	GrantExpiresUnix, Renewals uint64
+	LastError                  string
+}
+
+func (c *Client) Diagnostics() Diagnostics {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Diagnostics{Connected: c.ws != nil && unix() < c.expires, GrantExpiresUnix: c.expires, Renewals: c.renewals, LastError: c.lastError}
+}
+
+// Authenticate a replacement without blocking reads or writes on the live
+// socket. A failed refresh never extends the existing authorization.
+func (c *Client) renew(ctx context.Context, ws *websocket.Conn, end uint64) {
+	c.mu.Lock()
+	next := &Client{cfg: c.cfg, device: c.device, network: c.network}
+	c.mu.Unlock()
+	for {
+		expiry := time.Unix(int64(end), 0)
+		ttl := time.Until(expiry)
+		if ttl <= 0 {
+			c.drop(ws)
+			return
+		}
+		delay := ttl*2/3 - rand.N(1+ttl/20)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		for {
+			attempt, cancel := context.WithDeadline(ctx, expiry)
+			err := next.exchange(attempt, end)
+			cancel()
+			c.mu.Lock()
+			if c.ws != ws || ctx.Err() != nil {
+				c.mu.Unlock()
+				if err == nil {
+					next.ws.CloseNow()
+				}
+				return
+			}
+			if err == nil {
+				c.ws, c.handle, c.expires, c.state = next.ws, next.handle, next.expires, next.state
+				c.renewals++
+				c.lastError = ""
+				c.mu.Unlock()
+				go ws.CloseNow()
+				ws, end = next.ws, next.expires
+				break
+			}
+			c.lastError = "relay renewal failed"
+			c.mu.Unlock()
+			remaining := time.Until(expiry)
+			if remaining <= 0 {
+				c.drop(ws)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(min(remaining, max(100*time.Millisecond, remaining/4))):
+			}
 		}
 	}
 }

@@ -30,9 +30,9 @@ This reference documents the public Go packages, CBOR wire record kinds, determi
 | `overlay/resolver` | Local `<node>.<site>.ndx.internal` `Lookup` and `Discover` | Standard library only |
 | `overlay/service` | `Overlay`, `Listener`, `ServiceRef`, `PeerIdentity`, `VerifiedService` | Standard library only |
 | `overlay/transport` | Pure-Go `Engine`, packet filter, mandatory hybrid PQ TLS 1.3 | `golang.zx2c4.com/wireguard` (`gvisor/netstack`) |
-| `relay` | Encrypted WSS `Server`, `Client`, and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
-| `directory/*` | `bbolt` archive, `etcd/raft` Mode 2 consensus, `/v3/*` HTTP/2, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
-| `broker` | `AF_UNIX` `0600` with `SO_PEERCRED` (Linux/OpenBSD) and `LOCAL_PEERCRED` (FreeBSD) | Standard library only |
+| `relay` | Encrypted WSS `Server`, `Client` (proactive grant renewal), and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
+| `directory/*` | `bbolt` archive, `etcd/raft` Mode 2, `ReloadingTLS`, `snapshot.Supervisor`, `/v3/*`, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
+| `broker` | `AF_UNIX` `0600` (`SO_PEERCRED` / `LOCAL_PEERCRED`), `/broker/v1/diagnostics` | Standard library only |
 
 `core/*` packages never import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
 `overlay/*` packages never import `relay`, `directory/*`, or `cmd/*`.

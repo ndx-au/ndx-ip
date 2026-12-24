@@ -9,7 +9,7 @@ This guide is written for AI coding agents integrating `github.com/ndx-au/ndx-ip
 - **Module:** `github.com/ndx-au/ndx-ip` (Apache-2.0, public repository — **never** commit internal hostnames, private lab wiring, or secrets).
 - **Toolchain:** Go `1.27.1+` (uses stdlib `crypto/mldsa`, `crypto/mlkem`, `crypto/ed25519`, and hybrid PQ TLS 1.3 `tls.X25519MLKEM768` / `tls.SecP384r1MLKEM1024`).
 - **Build constraint:** Everything in `core/`, `overlay/`, `enrollment/`, `relay/`, `directory/`, `broker/`, and `cmd/*` MUST compile cleanly with `CGO_ENABLED=0` across `linux/{amd64,arm64}`, `openbsd/{amd64,arm64}`, `freebsd/{amd64,arm64}`, and `darwin/arm64`.
-- **Broker peer-UID isolation:** `broker/` uses pure-stdlib kernel peer-credential verification on Linux (`SO_PEERCRED`), OpenBSD (`SO_PEERCRED` via libc-safe `syscall.GetsockoptIPv6Mreq`), and FreeBSD (`LOCAL_PEERCRED` / `xucred`). Other platforms fall back to same-UID checks. `cmd/ndx-netd` supports optional `relay.HybridBind` (`RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, `RelayPeers`) with automatic handle refresh from `PeerView.Handles`, plus resilient `/v3/stream` reconnection with bounded backoff (halting immediately on `ROLLBACK`, `REVOKED`, `EQUIVOCATION`, or `TRUST`).
+- **Broker peer-UID isolation & managed online lifecycle:** `broker/` uses pure-stdlib kernel peer-credential verification on Linux (`SO_PEERCRED`), OpenBSD (`SO_PEERCRED` via libc-safe `syscall.GetsockoptIPv6Mreq`), and FreeBSD (`LOCAL_PEERCRED` / `xucred`). Other platforms fall back to same-UID checks. `cmd/ndx-netd` online state requires `Streams []string` (breaking change: singular `Stream` removed), uses `snapshot.Supervisor` for multi-endpoint failover with 50s stall detection and monotonic generation floor (halting immediately on `ROLLBACK`, `REVOKED`, `EQUIVOCATION`, or `TRUST`), reloads TLS certificates atomically via `consensus.ReloadingTLS`, exposes `GET /broker/v1/diagnostics`, and supports `relay.HybridBind` (`RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, `RelayPeers`) with proactive `RelayGrant` renewal and automatic handle refresh from `PeerView.Handles`. Cross-platform runtime and 18/18 test packages are verified on Linux (`amd64`), macOS (`arm64`), and OpenBSD 8.0 (`amd64`).
 - **Import boundaries (`boundary_test.go`):**
   - `core/*` MUST NOT import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
   - `overlay/*` MUST NOT import `relay`, `directory/*`, or `cmd/*`.
@@ -32,7 +32,7 @@ Pick the integration seam that matches the target host and privilege model:
    - Reference production integration: **NDX Sentinel** (`internal/mesh/`).
 2. **Privilege-separated sidecar or non-Go runtime (`broker.Client` + `cmd/ndx-netd`):**
    - Best when the application runs in Python/Node/Rust/containers, or when an AI agent harness (e.g., Hermes Agent) must call authorized C1 read or C2 write services without touching `WG`/`TLS` private keys or getting a generic signing/dial oracle.
-   - `ndx-netd` exposes `GET /broker/v1/identity`, `GET /broker/v1/resolve`, `POST /broker/v1/verify`, and `POST /broker/v1/call` (authorized C1 `GET` reads and C2 `POST` writes with mandatory `OperationID` / `X-Ndx-Operation-Id`, optional clean `Path` up to 8 segments / 256 bytes, and JSON body <= 256 KiB over HTTP/2). Inbound listeners over the broker still require future upstream multiplexing.
+   - `ndx-netd` exposes `GET /broker/v1/identity`, `GET /broker/v1/diagnostics`, `GET /broker/v1/resolve`, `POST /broker/v1/verify`, and `POST /broker/v1/call` (authorized C1 `GET` reads and C2 `POST` writes with mandatory `OperationID` / `X-Ndx-Operation-Id`, optional clean `Path` up to 8 segments / 256 bytes, and JSON body <= 256 KiB over HTTP/2). Inbound listeners over the broker still require future upstream multiplexing.
 3. **NAT-trapped / outbound-only peers (`relay.Client` + `relay.HybridBind`):**
    - Inject `*relay.HybridBind` into `transport.Config.Bind` so `overlay/transport` never imports `relay`.
    - Each peer gets a distinct synthetic IPv6 `AddrPort` in `relay.PeerPath` AND the identical `AddrPort` in `transport.Config.Endpoints`.
@@ -111,19 +111,30 @@ conn, verified, err := engine.Dial(ctx, ref)
 // 1. Open engine from initial framed records returned by GET /v3/view or bootstrap:
 engine, err := transport.OpenView(cfg, initialRecords)
 
-// 2. Keep engine updated via GET /v3/stream?minimum_generation=<pin.Generation>:
+// 2. Keep engine updated via snapshot.Supervisor across one or more /v3/stream origins:
+tlsCfg, certs, err := consensus.ReloadingTLS(certPath, keyPath, caPool)
+if err != nil { return err }
+_ = certs // certs.NotAfterUnix() reports current leaf expiry; SPKI must stay unchanged on reload.
 var protos http.Protocols
 protos.SetHTTP2(true)
 httpClient := &http.Client{
     Transport: &http.Transport{
         Protocols:       &protos,
-        TLSClientConfig: consensus.TLS(clientCert, caPool),
+        TLSClientConfig: tlsCfg,
     },
 }
-err = snapshot.Follow(ctx, httpClient, streamURL, func(raw [][]byte) error {
+sup := &snapshot.Supervisor{
+    Streams:           []string{"https://dir1.example:9443/v3/stream", "https://dir2.example:9443/v3/stream"},
+    MinimumGeneration: pin.Generation,
+    StallTimeout:      50 * time.Second, // Default 50s stall detection triggers failover.
+}
+err = sup.Run(ctx, httpClient, func(raw [][]byte) error {
     return engine.ApplyView(raw)
 })
 ```
+- **Multi-endpoint failover & terminal halts:** `snapshot.Supervisor` rotates across `Streams` with jittered backoff on disconnects or 50s stalls, enforces a monotonic `minimum_generation` floor, exposes `sup.Diagnostics() snapshot.Status`, and halts immediately without retry on terminal trust errors (`ROLLBACK`, `REVOKED`, `EQUIVOCATION`, `TRUST`, or certificate verification failure).
+- **Atomic TLS certificate reload (`consensus.ReloadingTLS`):** Both `ndx-ipd` (server/voter) and `ndx-netd` (client) reload cert/key pairs atomically on new handshakes while preserving the provisioned SPKI. Invalid or partial rotations leave the current unexpired pair active.
+- **Strict bootstrap validation & diagnostics (`ndx-ipd`):** `ndx-ipd` validates bootstrap roles and signing identity before opening durable storage, and exposes authenticated `GET /v3/diagnostics` for lifecycle metadata.
 - **Same-generation renewal vs generation bump:** `ApplyView` keeps active connections alive ONLY when the signed object set and generation are unchanged (fresh `PeerView` renewal). Any generation advance immediately drops old streams before activating the new admission table.
 - **Storage & WAL behavior (`ndx-ipd`):** `directory/state.Store` seals an authenticated `tip` record via HKDF-SHA256 on every commit for `O(1)` restarts while keeping full `archive` and `checkpoints` buckets; call `Store.VerifyArchive()` for full genesis-to-tip audits. In Mode 2, `directory/consensus.Node` safely compacts the Raft WAL in bbolt only behind the minimum matched index of all static voters (retaining >= 16 entries) so offline voters still catch up without remote snapshots.
 - **Disconnect handling:** If `snapshot.Follow` returns an error, do NOT trust cached routes beyond `table.Expires()`. Reconnect with `minimum_generation` set to your persisted `Pin.Generation`.
@@ -148,7 +159,8 @@ hb, err := relay.NewHybridBind(rc, conn.NewDefaultBind(), []relay.PeerPath{
 // Pass hb to transport.Config.Bind and Endpoints: map[w.ID]netip.AddrPort{peerID: peerSynth}.
 ```
 - **When `Direct` is empty (`""`) and `directBind == nil`:** `HybridBind` runs in pure relay-only mode (zero UDP sockets opened!).
-- **Handle updates:** When a peer reconnects to `ndx-relay`, its 16-byte handle changes. Update via `hb.UpdateHandle(peerSynth, newHandle)` ONLY from an authenticated `PeerView` (`Handles` field).
+- **Proactive `RelayGrant` renewal & handle continuity:** `relay.Client` automatically renews `RelayGrant` before expiry (preserving the 60-second maximum grant lifetime) by calling `ClientConfig.Grant`. On `ndx-relay`, a fresh authenticated connection for the same device and proof key retains its live session handle while rechecking peer permissions for queued traffic.
+- **Handle updates:** When a peer reconnects to `ndx-relay` with a new handle, update via `hb.UpdateHandle(peerSynth, newHandle)` ONLY from an authenticated `PeerView` (`Handles` field).
 - **Rotated device keys in `ndx-relay`:** Populate `relay.Enrollment.Rotations` (`[]relay.Rotation{Record, Incarnation, Binding}`) in `relay.Trust`; `Trust.Check` verifies the ordered rotation chain via `core/identity`, binds `IPNodeRecord.Incarnation` to the latest rotation, and rejects superseded pre-rotation keys.
 - **Direct confirmation:** NEVER call `hb.ConfirmDirect(peerSynth)` upon receiving raw unauthenticated UDP datagrams. `HybridBind` automatically confirms direct progress when WireGuard sends a handshake response (type 2) or encrypted transport packet (type 4) over the adopted endpoint.
 

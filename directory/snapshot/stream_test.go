@@ -9,6 +9,9 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -18,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,6 +273,173 @@ func TestFraming(t *testing.T) {
 	for _, data := range [][]byte{{}, {0, 0}, {0, 0, 0, 0}, {0, 0, 0, 4, 1}, {0, 16, 0, 1}} {
 		if _, err := snapshot.Read(bytes.NewReader(data), false); err == nil {
 			t.Fatal("accepted invalid transfer")
+		}
+	}
+}
+
+func TestSupervisor(t *testing.T) {
+	f := setup(t, 1)
+	store := f.open(t)
+	check(t, store.Commit(f.mutation(t)))
+	first, _, _, err := store.View(f.provider, 1, now(), enrollment.Cursor{})
+	check(t, err)
+	f.revoke(t, f.reader)
+	check(t, store.Commit(f.mutation(t)))
+	second, _, _, err := store.View(f.provider, 2, now(), enrollment.Cursor{})
+	check(t, err)
+	pair, _ := cert(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(pair.Leaf)
+	for _, scenario := range []string{"drop", "stall", "revoked", "bad-cert"} {
+		t.Run(scenario, func(t *testing.T) {
+			p := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+			var calls atomic.Int32
+			handler := http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+				i := calls.Add(1)
+				if i > 3 {
+					t.Error("retried terminal error")
+					out.WriteHeader(403)
+					return
+				}
+				if r.URL.Path != []string{"/one", "/two", "/one"}[i-1] || r.URL.Query().Get("minimum_generation") != []string{"1", "1", "2"}[i-1] {
+					t.Error(r.URL)
+				}
+				raw := first
+				if i == 2 {
+					raw = second
+				}
+				if err := snapshot.Write(out, raw); err != nil {
+					t.Error(err)
+				}
+				if i == 1 && scenario == "stall" {
+					http.NewResponseController(out).Flush()
+					<-r.Context().Done()
+				}
+			})
+			srv := &http.Server{Handler: handler, TLSConfig: consensus.TLS(pair, roots)}
+			go srv.ServeTLS(p, "", "")
+			defer srv.Close()
+			cfg := consensus.TLS(pair, roots)
+			if scenario == "bad-cert" {
+				cfg.ServerName = "untrusted.example"
+			}
+			client := &http.Client{Transport: &http.Transport{DialContext: p.dial, TLSClientConfig: cfg, ForceAttemptHTTP2: true}}
+			defer client.CloseIdleConnections()
+			sup := snapshot.Supervisor{Streams: []string{"https://directory.example/one", "https://directory.example/two"}, MinimumGeneration: 1, StallTimeout: 500 * time.Millisecond, After: func(time.Duration) <-chan time.Time { return time.After(0) }}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			pin := f.pin
+			accepted := 0
+			err := sup.Run(ctx, client, func(raw [][]byte) error {
+				if scenario == "revoked" {
+					return w.Fail(w.REVOKED, "viewer")
+				}
+				_, e := enrollment.VerifyView(&pin, raw, f.provider, now())
+				if e == nil {
+					accepted++
+				}
+				return e
+			})
+			d := sup.Diagnostics()
+			if scenario == "bad-cert" {
+				if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok || calls.Load() != 0 || d.Failovers != 0 {
+					t.Fatal(err, d)
+				}
+				return
+			}
+			cause, ok := errors.AsType[*w.Error](err)
+			if !ok {
+				t.Fatal(err)
+			}
+			if scenario == "revoked" {
+				if cause.Code != w.REVOKED || calls.Load() != 1 {
+					t.Fatal(err, d)
+				}
+				return
+			}
+			if cause.Code != w.ROLLBACK || accepted != 2 || d.Generation != 2 || d.Failovers != 2 || !d.Stale || len(pin.Tombstones) == 0 || calls.Load() != 3 {
+				t.Fatal(err, d, accepted, len(pin.Tombstones))
+			}
+		})
+	}
+}
+
+func TestSupervisorRejectsStreams(t *testing.T) {
+	for _, streams := range [][]string{nil, {"http://directory.example"}, {"https://user@directory.example"}, {"https://:443"}, {"https://directory.example?minimum_generation=bad"}} {
+		s := snapshot.Supervisor{Streams: streams}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if s.Run(ctx, http.DefaultClient, func([][]byte) error { return nil }) == nil {
+			t.Fatal(streams)
+		}
+	}
+}
+
+func TestDirectoryReloadAndDiagnostics(t *testing.T) {
+	pair, id := cert(t)
+	dir := t.TempDir()
+	path, key := filepath.Join(dir, "cert"), filepath.Join(dir, "key")
+	save := func(path, kind string, data []byte) {
+		check(t, os.WriteFile(path+".next", pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600))
+		check(t, os.Rename(path+".next", path))
+	}
+	pk, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	check(t, err)
+	save(key, "PRIVATE KEY", pk)
+	save(path, "CERTIFICATE", pair.Certificate[0])
+	roots := x509.NewCertPool()
+	roots.AddCert(pair.Leaf)
+	cfg, provider, err := consensus.ReloadingTLS(path, key, roots)
+	check(t, err)
+	save(path, "CERTIFICATE", []byte("partial"))
+	old, err := cfg.GetCertificate(nil)
+	check(t, err)
+	if !old.Leaf.Equal(pair.Leaf) {
+		t.Fatal("lost old certificate")
+	}
+	tmpl := *pair.Leaf
+	tmpl.NotAfter = tmpl.NotAfter.Add(time.Hour)
+	der, err := x509.CreateCertificate(nil, &tmpl, &tmpl, pair.Leaf.PublicKey, pair.PrivateKey)
+	check(t, err)
+	save(path, "CERTIFICATE", der)
+	next, err := cfg.GetClientCertificate(nil)
+	check(t, err)
+	server, err := cfg.GetCertificate(nil)
+	check(t, err)
+	if next != server || next == old || provider.NotAfterUnix() != tmpl.NotAfter.Unix() {
+		t.Fatal("reload")
+	}
+	roots.AddCert(next.Leaf)
+	f := setup(t, 1)
+	store := f.open(t)
+	check(t, store.Commit(f.mutation(t)))
+	api := &snapshot.API{Store: store, Mode: 1, CertExpiry: provider.NotAfterUnix, Admins: map[[32]byte]bool{id: true}}
+	other, _ := cert(t)
+	roots.AddCert(other.Leaf)
+	p := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+	srv := &http.Server{Handler: api, TLSConfig: cfg}
+	go srv.ServeTLS(p, "", "")
+	defer srv.Close()
+	for _, allowed := range []bool{true, false} {
+		c := cfg
+		if !allowed {
+			c = consensus.TLS(other, roots)
+		}
+		client := &http.Client{Transport: &http.Transport{DialContext: p.dial, TLSClientConfig: c, ForceAttemptHTTP2: true}, Timeout: 3 * time.Second}
+		defer client.CloseIdleConnections()
+		resp, err := client.Get("https://directory.example/v3/diagnostics")
+		check(t, err)
+		defer resp.Body.Close()
+		if !allowed {
+			if resp.StatusCode != 403 {
+				t.Fatal(resp.Status)
+			}
+			continue
+		}
+		var data map[string]int64
+		check(t, json.NewDecoder(resp.Body).Decode(&data))
+		if resp.Header.Get("Cache-Control") != "no-store" || len(data) != 7 || data["generation"] != 1 || data["mode"] != 1 || data["admin_count"] != 1 || data["cert_not_after_unix"] != tmpl.NotAfter.Unix() {
+			t.Fatal(data)
 		}
 	}
 }

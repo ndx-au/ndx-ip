@@ -70,7 +70,7 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
   --bundle /var/lib/ndx-netd/bundle-1.ndx
 ```
 
-4. For Mode 1 or Mode 2, add `Stream`, `CA`, `Cert`, and `Key` fields to `device.json` and omit `--bundle`:
+4. For Mode 1 or Mode 2, add `Streams` (a nonempty array of HTTPS `/v3/stream` URLs), `CA`, `Cert`, and `Key` fields to `device.json` and omit `--bundle`:
 
 ```sh
 ./bin/ndx-netd serve \
@@ -82,9 +82,11 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
 <!-- ndx-ste-mode: description -->
 
 `ndx-netd` saves updated trust pins back into `device.json` atomically before activating a new view.
-On transient Mode 1 or Mode 2 stream disconnects, `ndx-netd` reconnects with bounded backoff and its persisted `minimum_generation` floor while expired views fail closed.
+Online mode uses `snapshot.Supervisor` to rotate across `Streams` on disconnect or after 50 seconds without a complete update, enforcing the persisted `minimum_generation` floor while expired views fail closed.
+Note: `Streams` replaces the removed singular `Stream` field.
 On permanent trust, revocation, rollback, or quarantine failures, `ndx-netd` stops immediately.
-Optional `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, and `RelayPeers` fields enable `ndx-relay` `HybridBind` traversal with automatic handle updates from authenticated `PeerView` streams.
+Directory client TLS certificates reload atomically on new handshakes while preserving the provisioned SPKI.
+Optional `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, and `RelayPeers` fields enable `ndx-relay` `HybridBind` traversal with proactive `RelayGrant` renewal (within the 60-second limit), session handle continuity, and automatic handle updates from authenticated `PeerView` streams.
 
 ## Step 2: Call services from Go with broker.Client
 
@@ -180,6 +182,7 @@ Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the 
 | Method and path | Purpose |
 |---|---|
 | `GET /broker/v1/identity` | Returns public `ndi:` ID, incarnation, generation, peer count, and a fresh `Ndx-Request-Id` header |
+| `GET /broker/v1/diagnostics` | Returns local lifecycle metadata for directory stream failover, generation, and relay renewal |
 | `GET /broker/v1/resolve?name=<fqdn>` | Resolves a viewer-scoped name and returns services and stale status |
 | `POST /broker/v1/verify` | Tests a `service.ServiceRef` (and optional base64 signed evidence) against the live view |
 | `POST /broker/v1/call` | Executes one authorized C1 read or C2 write over hybrid TLS 1.3 and WireGuard |

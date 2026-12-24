@@ -77,6 +77,7 @@ func (restrictedStreams) Dial(context.Context, service.ServiceRef) (net.Conn, se
 func (restrictedStreams) Listen(service.ServiceRef) (service.Listener, error) { return nil, denied }
 
 type Server struct {
+	Diagnostics func() Status
 	restrictedStreams
 	engine  *transport.Engine
 	slots   chan struct{}
@@ -172,6 +173,11 @@ func (s *Server) dispatch(out http.ResponseWriter, r *http.Request) (any, error)
 	now := uint64(time.Now().Unix())
 	res := resolver.Resolver{Snapshot: s.engine.Snapshot}
 	switch r.Method + " " + r.URL.Path {
+	case "GET " + prefix + "diagnostics", "GET /v1/diagnostics":
+		if s.Diagnostics == nil {
+			return nil, denied
+		}
+		return s.Diagnostics(), nil
 	case "GET " + prefix + "identity":
 		t := s.engine.Snapshot()
 		if t == nil {
@@ -339,4 +345,15 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 		return zero, denied
 	}
 	return Response{resp.StatusCode, resp.Header, body}, nil
+}
+
+// Status contains only public lifecycle metadata for the local principal.
+type Status struct {
+	ActiveStream     string `json:"active_stream"`
+	Generation       uint64 `json:"generation"`
+	LastUpdateUnix   int64  `json:"last_update_unix"`
+	CertNotAfterUnix int64  `json:"cert_not_after_unix"`
+	RelayConnected   bool   `json:"relay_connected"`
+	GrantExpiresUnix uint64 `json:"grant_expires_unix"`
+	Stale            bool   `json:"stale"`
 }

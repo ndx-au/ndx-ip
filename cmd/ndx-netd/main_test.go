@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -143,7 +144,7 @@ func directoryStream(t *testing.T, s *state, handler http.HandlerFunc) dialFunc 
 	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
 	check(t, err)
 	dir := t.TempDir()
-	s.Stream = "https://directory.example/v3/stream?keep=yes"
+	s.Streams = []string{"https://directory.example/v3/stream?keep=yes"}
 	s.Cert = filepath.Join(dir, "cert")
 	s.CA = s.Cert
 	s.Key = filepath.Join(dir, "key")
@@ -170,7 +171,7 @@ func TestFollowBackoffAndCancel(t *testing.T) {
 	want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 15 * time.Second}
 	i := 0
 	after := func(d time.Duration) <-chan time.Time {
-		if d != want[i] {
+		if d > want[i] || d < want[i]*4/5 {
 			t.Fatalf("retry %d delay %v", i, d)
 		}
 		i++
@@ -180,7 +181,7 @@ func TestFollowBackoffAndCancel(t *testing.T) {
 		}
 		return time.After(0)
 	}
-	check(t, followStream(ctx, s, transport.Config{}, nil, dial, after))
+	check(t, new(managed).followStream(ctx, s, transport.Config{}, nil, dial, after))
 	if int(calls.Load()) != len(want) || i != len(want) {
 		t.Fatalf("requests %d, delays %d", calls.Load(), i)
 	}
@@ -360,7 +361,7 @@ func TestFollowReconnectRelayAndRollback(t *testing.T) {
 	}
 	var engine *transport.Engine
 	after := func(d time.Duration) <-chan time.Time {
-		if d != 250*time.Millisecond {
+		if d > 250*time.Millisecond || d < 200*time.Millisecond {
 			t.Fatalf("delay after successful update %v", d)
 		}
 		switch requests.Load() {
@@ -398,7 +399,7 @@ func TestFollowReconnectRelayAndRollback(t *testing.T) {
 		}
 		return time.After(0)
 	}
-	err = followStream(ctx, s, cfg, serve, dial, after)
+	err = new(managed).followStream(ctx, s, cfg, serve, dial, after)
 	if x, ok := errors.AsType[*w.Error](err); !ok || x.Code != w.ROLLBACK || requests.Load() != 3 {
 		t.Fatalf("requests %d, error %v", requests.Load(), err)
 	}
@@ -419,11 +420,24 @@ func TestFollowRefused(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	err := followStream(ctx, s, transport.Config{}, nil, dial, func(time.Duration) <-chan time.Time {
+	err := new(managed).followStream(ctx, s, transport.Config{}, nil, dial, func(time.Duration) <-chan time.Time {
 		t.Fatal("retried authorization failure")
 		return nil
 	})
 	if x, ok := errors.AsType[*w.Error](err); !ok || x.Code != w.TRUST {
 		t.Fatal(err)
+	}
+}
+
+func TestOnlineRequiresStreams(t *testing.T) {
+	dir := t.TempDir()
+	check(t, os.Chmod(dir, 0700))
+	path := filepath.Join(dir, "state")
+	for _, mode := range []w.Mode{1, 2} {
+		check(t, save(path, state{DeviceID: identity.DeviceID{1}.String(), Pin: enrollment.Pin{OnlineMode: mode}}))
+		err := run(t.Context(), []string{"serve", "--state", path, "--socket", filepath.Join(dir, "sock")})
+		if err == nil || !strings.Contains(err.Error(), "use serve") {
+			t.Fatal(mode, err)
+		}
 	}
 }

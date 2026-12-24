@@ -29,6 +29,7 @@ The relay provides two outer layers of defense:
 - Inner transport: WireGuard encryption plus end-to-end hybrid post-quantum TLS 1.3 between the peers.
 
 Each client authenticates with a short-lived signed `RelayGrant` (maximum lifetime 60 seconds) and a `RelayProof` bound to the TLS exporter (`EXPORTER-NDX-v3-RelayProof`) and server challenge.
+`relay.Client` renews `RelayGrant` proactively before expiry while preserving the 60-second maximum lifetime and keeping the active session handle for the same device and proof key.
 The relay stores routing handles in memory only and writes zero packets to disk.
 
 ## Step 1: Start ndx-relay

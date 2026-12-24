@@ -328,7 +328,7 @@ func TestIngressLateGrantAndRevocation(t *testing.T) {
 	f.routes[1].ExpectedTargetUID = &wrong
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	done := make(chan error, 1)
-	go func() { done <- serveServices(ctx, provider, "", 0, f.routes) }()
+	go func() { done <- new(managed).serveServices(ctx, provider, "", 0, f.routes) }()
 	defer func() {
 		cancel()
 		select {
@@ -422,15 +422,16 @@ func TestIngressSharedTrustFailure(t *testing.T) {
 	bind := &transport.LocalBind{}
 	a, b := p.Network.Nodes[0], p.Network.Nodes[1]
 	cfg := transport.Config{Device: p.Ref.Provider, Pin: p.Network.Pin, WG: b.WG, TLS: b.TLS, Bind: bind}
+	var m managed
 	sock := filepath.Join(f.dir, "broker")
 	serve := func(ctx context.Context, e *transport.Engine) error {
-		return serveServices(ctx, e, sock, os.Geteuid(), f.routes[:1])
+		return m.serveServices(ctx, e, sock, os.Geteuid(), f.routes[:1])
 	}
 	ready := make(chan struct{}, 2)
 	next := make(chan time.Time)
 	after := func(time.Duration) <-chan time.Time { ready <- struct{}{}; return next }
 	done := make(chan error, 1)
-	go func() { done <- followStream(ctx, s, cfg, serve, dial, after) }()
+	go func() { done <- m.followStream(ctx, s, cfg, serve, dial, after) }()
 	wait := func() {
 		select {
 		case <-ready:
@@ -447,6 +448,11 @@ func TestIngressSharedTrustFailure(t *testing.T) {
 	read := openClient(t, ctx, client, p.Ref)
 	ipc := broker.NewClient(sock)
 	defer ipc.Close()
+	d, err := ipc.Diagnostics(ctx)
+	check(t, err)
+	if d.Generation != 1 || d.LastUpdateUnix == 0 || d.CertNotAfterUnix <= time.Now().Unix() || d.Stale {
+		t.Fatal(d)
+	}
 	_, err = ipc.Identity()
 	check(t, err)
 	for i := range 2 {

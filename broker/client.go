@@ -124,3 +124,8 @@ func (c *Client) VerifyEvidence(ctx context.Context, ref service.ServiceRef, raw
 	_, err = c.request(ctx, "verify", verification{ref, raw}, &v)
 	return
 }
+
+func (c *Client) Diagnostics(ctx context.Context) (v Status, err error) {
+	_, err = c.request(ctx, "diagnostics", nil, &v)
+	return
+}

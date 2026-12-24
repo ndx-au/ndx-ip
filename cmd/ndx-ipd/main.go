@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -52,7 +51,7 @@ var invalid = errors.New("invalid directory configuration")
 
 func digest(s string) ([32]byte, error) {
 	raw, err := hex.DecodeString(s)
-	if err != nil || len(raw) != 32 {
+	if err != nil || len(raw) != 32 || [32]byte(raw) == ([32]byte{}) {
 		return [32]byte{}, invalid
 	}
 	return [32]byte(raw), nil
@@ -96,33 +95,49 @@ func run(ctx context.Context, args []string) error {
 	if !ca.AppendCertsFromPEM([]byte(b.CA)) {
 		return invalid
 	}
-	cert, err := tls.LoadX509KeyPair(*crt, *key)
+	api, signer, err := b.authorize()
 	if err != nil {
 		return err
 	}
-	cfg := consensus.TLS(cert, ca)
-	signer, err := crypto.NewEd25519FromSeed(b.DirectorySeed)
+	cfg, certs, err := consensus.ReloadingTLS(*crt, *key, ca)
 	if err != nil {
 		return err
 	}
-	api := &snapshot.API{Admins: map[[32]byte]bool{}, Viewers: map[[32]byte]w.ID{}}
-	for _, s := range b.Admins {
-		h, err := digest(s)
+	api.CertExpiry = certs.NotAfterUnix
+	api.RaftID = *id
+	var link *consensus.HTTPS
+	var ids []uint64
+	if *mode == 2 {
+		cert, err := cfg.GetCertificate(nil)
 		if err != nil {
 			return err
 		}
-		api.Admins[h] = true
-	}
-	for s, dev := range b.Viewers {
-		h, err := digest(s)
-		if err != nil {
-			return err
+		link = &consensus.HTTPS{ID: *id, Config: cfg, Hosts: map[uint64]string{}, Pins: map[uint64][32]byte{}}
+
+		used := map[[32]byte]bool{}
+		for _, part := range strings.Split(*peers, ",") {
+			num, host, _ := strings.Cut(part, "=")
+			n, err := strconv.ParseUint(num, 10, 64)
+			if err != nil {
+				return invalid
+			}
+			name, port, splitErr := net.SplitHostPort(host)
+			numPort, portErr := strconv.ParseUint(port, 10, 16)
+			if splitErr != nil || name == "" || portErr != nil || numPort == 0 || strings.ContainsAny(host, "/@?#") {
+				return invalid
+			}
+			h, err := digest(b.Voters[n])
+			if err != nil || used[h] {
+				return invalid
+			}
+			used[h] = true
+			link.Hosts[n] = host
+			link.Pins[n] = h
+			ids = append(ids, n)
 		}
-		v, err := identity.ParseDeviceID(dev)
-		if err != nil {
-			return err
+		if len(ids) != len(b.Voters) || cert.Leaf == nil || sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo) != link.Pins[*id] {
+			return invalid
 		}
-		api.Viewers[h] = w.ID(v)
 	}
 	if err = os.MkdirAll(*dir, 0700); err != nil {
 		return err
@@ -140,30 +155,6 @@ func run(ctx context.Context, args []string) error {
 	defer cancel()
 	var voter *consensus.Node
 	if *mode == 2 {
-		link := &consensus.HTTPS{ID: *id, Config: cfg, Hosts: map[uint64]string{}, Pins: map[uint64][32]byte{}}
-		var ids []uint64
-		used := map[[32]byte]bool{}
-		for _, part := range strings.Split(*peers, ",") {
-			num, host, _ := strings.Cut(part, "=")
-			n, err := strconv.ParseUint(num, 10, 64)
-			if err != nil {
-				return invalid
-			}
-			if _, _, err = net.SplitHostPort(host); err != nil || strings.ContainsAny(host, "/@?#") {
-				return invalid
-			}
-			h, err := digest(b.Voters[n])
-			if err != nil || used[h] {
-				return invalid
-			}
-			used[h] = true
-			link.Hosts[n] = host
-			link.Pins[n] = h
-			ids = append(ids, n)
-		}
-		if cert.Leaf == nil || sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo) != link.Pins[*id] {
-			return invalid
-		}
 		voter, err = consensus.Start(filepath.Join(*dir, "raft.db"), *id, ids, store, link)
 		if err != nil {
 			return err
@@ -171,6 +162,7 @@ func run(ctx context.Context, args []string) error {
 		defer voter.Close()
 		link.Node = voter
 		api.Writer = voter
+		api.Leader = voter.Leader
 		mux.Handle("/raft", link)
 	}
 	failures := make(chan error, 4)
@@ -250,4 +242,39 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func (b bootstrap) authorize() (*snapshot.API, crypto.KeyPair, error) {
+	signer, err := crypto.NewEd25519FromSeed(b.DirectorySeed)
+	if err != nil || w.Digest("KEYS", signer.Public()) != b.Pin.Directory || len(b.Admins) == 0 || len(b.Viewers) == 0 {
+		return nil, crypto.KeyPair{}, invalid
+	}
+	api := &snapshot.API{Mode: b.Pin.OnlineMode, Admins: map[[32]byte]bool{}, Viewers: map[[32]byte]w.ID{}}
+	for _, s := range b.Admins {
+		h, err := digest(s)
+		if err != nil || api.Admins[h] {
+			return nil, crypto.KeyPair{}, invalid
+		}
+		api.Admins[h] = true
+	}
+	for s, dev := range b.Viewers {
+		h, err := digest(s)
+		v, e := identity.ParseDeviceID(dev)
+		if _, exists := api.Viewers[h]; err != nil || e != nil || exists || v == (identity.DeviceID{}) {
+			return nil, crypto.KeyPair{}, invalid
+		}
+		api.Viewers[h] = w.ID(v)
+	}
+	if api.Mode == 1 && len(b.Voters) != 0 || api.Mode == 2 && len(b.Voters) != 3 && len(b.Voters) != 5 {
+		return nil, crypto.KeyPair{}, invalid
+	}
+	used := map[[32]byte]bool{}
+	for id, s := range b.Voters {
+		h, err := digest(s)
+		if id == 0 || err != nil || used[h] {
+			return nil, crypto.KeyPair{}, invalid
+		}
+		used[h] = true
+	}
+	return api, signer, nil
 }

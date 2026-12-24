@@ -247,12 +247,16 @@ func testBroker(t *testing.T, write bool) {
 	defer srv.Close()
 	go srv.Serve(pl)
 	s := New(e)
+	s.Diagnostics = func() Status { return Status{Generation: 8, RelayConnected: true, GrantExpiresUnix: 99} }
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	l := &injected{ch: make(chan net.Conn, 2)}
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	go s.Serve(ctx, l)
 	client := NewClientDialer(l.dial)
+	if d, err := client.Diagnostics(ctx); err != nil || d.Generation != 8 || !d.RelayConnected || d.GrantExpiresUnix != 99 {
+		t.Fatal(d, err)
+	}
 	defer client.Close()
 
 	reject := func(c Call) {
