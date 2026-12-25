@@ -9,8 +9,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ndx-au/ndx-ip/directory/state"
@@ -39,18 +41,23 @@ func (Single) Barrier(ctx context.Context) error { return ctx.Err() }
 type Transport interface{ Send(uint64, []byte) }
 
 type Node struct {
-	id         uint64
-	voters     []uint64
-	r          raft.Node
-	db         *bolt.DB
-	mem        *raft.MemoryStorage
-	store      *state.Store
-	link       Transport
-	applied    uint64
-	pending    sync.Map
-	stop, done chan struct{}
-	once       sync.Once
-	err        error
+	id             uint64
+	voters         []uint64
+	r              raft.Node
+	db             *bolt.DB
+	mem            *raft.MemoryStorage
+	store          *state.Store
+	link           Transport
+	applied        uint64
+	reads          []raft.ReadState
+	floorTarget    uint64
+	floorTerm      uint64
+	floorSentAt    time.Time
+	floorProposals atomic.Uint64
+	pending        sync.Map
+	stop, done     chan struct{}
+	once           sync.Once
+	err            error
 }
 
 var broken = errors.New("inconsistent voter storage or membership")
@@ -205,7 +212,14 @@ const compactBatch = 8
 func (n *Node) proposeFloor() {
 	status := n.r.Status()
 	if status.Lead != n.id {
+		n.floorTarget = 0
+		n.floorTerm = 0
 		return
+	}
+	term := status.GetTerm()
+	if term != n.floorTerm {
+		n.floorTarget = 0
+		n.floorTerm = term
 	}
 	floor := n.applied
 	for _, id := range n.voters {
@@ -215,10 +229,19 @@ func (n *Node) proposeFloor() {
 	if floor < first-1+compactTail+compactBatch {
 		return
 	}
-	raw, _ := json.Marshal(command{Floor: floor - compactTail})
+	target := floor - compactTail
+	if n.floorTarget >= target && time.Since(n.floorSentAt) < 2*time.Second {
+		return
+	}
+	raw, _ := json.Marshal(command{Floor: target})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_ = n.r.Propose(ctx, raw)
+	if err := n.r.Propose(ctx, raw); err == nil {
+		n.floorTarget = target
+		n.floorTerm = term
+		n.floorSentAt = time.Now()
+		n.floorProposals.Add(1)
+	}
 }
 
 func (n *Node) snapshot(snap *pb.Snapshot, floor uint64) error {
@@ -322,17 +345,31 @@ func (n *Node) ready(rd raft.Ready) error {
 		if err = n.snapshot(snap, cmd.Floor); err != nil {
 			return err
 		}
+		if cmd.Floor != 0 && cmd.Floor >= n.floorTarget {
+			n.floorTarget = 0
+		}
 		n.finish(cmd.ID, rejected)
 	}
-	for _, r := range rd.ReadStates {
-		if n.applied >= r.Index {
-			n.finish(string(r.RequestCtx), nil)
+	n.reads = append(n.reads, rd.ReadStates...)
+	if len(n.reads) > 0 {
+		keep := n.reads[:0]
+		for _, r := range n.reads {
+			if n.applied >= r.Index {
+				n.finish(string(r.RequestCtx), nil)
+			} else {
+				keep = append(keep, r)
+			}
 		}
+		clear(n.reads[len(keep):])
+		n.reads = keep
 	}
 	return nil
 }
 func (n *Node) run() {
-	defer close(n.done)
+	defer func() {
+		n.reads = nil
+		close(n.done)
+	}()
 	defer n.r.Stop()
 	tick := time.NewTicker(35 * time.Millisecond)
 	defer tick.Stop()
@@ -352,7 +389,15 @@ func (n *Node) run() {
 	}
 }
 func (n *Node) Close() error {
-	n.once.Do(func() { close(n.stop); <-n.done; n.err = errors.Join(n.err, n.db.Close()) })
+	n.once.Do(func() {
+		close(n.stop)
+		<-n.done
+		var linkErr error
+		if closer, ok := n.link.(io.Closer); ok {
+			linkErr = closer.Close()
+		}
+		n.err = errors.Join(n.err, linkErr, n.db.Close())
+	})
 	return n.err
 }
 func (n *Node) Leader() uint64 { return n.r.Status().Lead }

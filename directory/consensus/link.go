@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,9 +61,57 @@ type HTTPS struct {
 	clients     sync.Map
 	inflight    chan struct{}
 	once        sync.Once
+	closed      atomic.Bool
+}
+
+func (h *HTTPS) client(to uint64) *http.Client {
+	if h.closed.Load() {
+		return nil
+	}
+	if c, ok := h.clients.Load(to); ok {
+		return c.(*http.Client)
+	}
+	cfg := h.Config.Clone()
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if Hybrid(cs) != nil || sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo) != h.Pins[to] {
+			return broken
+		}
+		return nil
+	}
+	fresh := &http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, DialContext: h.DialContext},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return broken },
+	}
+	actual, loaded := h.clients.LoadOrStore(to, fresh)
+	if loaded {
+		fresh.CloseIdleConnections()
+	}
+	if h.closed.Load() {
+		h.clients.Delete(to)
+		actual.(*http.Client).CloseIdleConnections()
+		return nil
+	}
+	return actual.(*http.Client)
+}
+
+// Close closes idle connections across all cached peer HTTP clients and stops future sends.
+func (h *HTTPS) Close() error {
+	h.closed.Store(true)
+	h.clients.Range(func(k, v any) bool {
+		if c, ok := v.(*http.Client); ok {
+			c.CloseIdleConnections()
+		}
+		h.clients.Delete(k)
+		return true
+	})
+	return nil
 }
 
 func (h *HTTPS) Send(to uint64, data []byte) {
+	if h.closed.Load() {
+		return
+	}
 	h.once.Do(func() { h.inflight = make(chan struct{}, 64) })
 	select {
 	case h.inflight <- struct{}{}:
@@ -71,20 +120,16 @@ func (h *HTTPS) Send(to uint64, data []byte) {
 	}
 	go func() {
 		defer func() { <-h.inflight }()
-		cfg := h.Config.Clone()
-		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			if Hybrid(cs) != nil || sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo) != h.Pins[to] {
-				return broken
-			}
-			return nil
+		client := h.client(to)
+		if client == nil {
+			return
 		}
-		client, _ := h.clients.LoadOrStore(to, &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, DialContext: h.DialContext}, CheckRedirect: func(*http.Request, []*http.Request) error { return broken }})
 		req, err := http.NewRequest("POST", "https://"+h.Hosts[to]+"/raft", bytes.NewReader(data))
 		if err != nil {
 			return
 		}
 		req.Header.Set("Raft-From", strconv.FormatUint(h.ID, 10))
-		resp, err := client.(*http.Client).Do(req)
+		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 		}

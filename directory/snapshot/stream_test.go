@@ -241,7 +241,7 @@ func TestRaftHTTP2(t *testing.T) {
 	stores := map[uint64]*state.Store{}
 	for _, id := range ids {
 		cfg := consensus.TLS(certs[id], roots)
-		h := &consensus.HTTPS{ID: id, Hosts: hosts, Pins: pins, Config: cfg, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		h := &consensus.HTTPS{ID: id, Hosts: hosts, Pins: pins, Config: cfg.Clone(), DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return listeners[addr].dial(ctx, network, addr)
 		}}
 		stores[id] = f.open(t)
@@ -250,7 +250,7 @@ func TestRaftHTTP2(t *testing.T) {
 		h.Node = n
 		nodes[id] = n
 		t.Cleanup(func() { check(t, n.Close()) })
-		srv := &http.Server{Handler: h, TLSConfig: cfg}
+		srv := &http.Server{Handler: h, TLSConfig: cfg.Clone()}
 		go srv.ServeTLS(listeners[hosts[id]], "", "")
 		t.Cleanup(func() { srv.Close() })
 	}
@@ -267,6 +267,111 @@ func TestRaftHTTP2(t *testing.T) {
 	// Exercise submission, quorum read, push and live teardown on a follower.
 	follower := nodes[1].Leader()%3 + 1
 	exerciseStream(t, f, stores[follower], nodes[follower])
+}
+
+func TestFollowerBarrierUnderWriteBurst(t *testing.T) {
+	f := setup(t, 2)
+	ids := []uint64{1, 2, 3}
+	certs := map[uint64]tls.Certificate{}
+	pins := map[uint64][32]byte{}
+	hosts := map[uint64]string{}
+	listeners := map[string]*pipes{}
+	roots := x509.NewCertPool()
+	for _, id := range ids {
+		certs[id], pins[id] = cert(t)
+		roots.AddCert(certs[id].Leaf)
+		hosts[id] = fmt.Sprintf("directory.example:%d", 9100+id)
+		listeners[hosts[id]] = &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+	}
+	nodes := map[uint64]*consensus.Node{}
+	stores := map[uint64]*state.Store{}
+	for _, id := range ids {
+		cfg := consensus.TLS(certs[id], roots)
+		h := &consensus.HTTPS{ID: id, Hosts: hosts, Pins: pins, Config: cfg.Clone(), DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return listeners[addr].dial(ctx, network, addr)
+		}}
+		stores[id] = f.open(t)
+		n, err := consensus.Start(filepath.Join(t.TempDir(), "raft"), id, ids, stores[id], h)
+		check(t, err)
+		h.Node = n
+		nodes[id] = n
+		t.Cleanup(func() { check(t, n.Close()) })
+		srv := &http.Server{Handler: h, TLSConfig: cfg.Clone()}
+		go srv.ServeTLS(listeners[hosts[id]], "", "")
+		t.Cleanup(func() { srv.Close() })
+	}
+	eventually(t, func() bool { return nodes[1].Leader() != 0 })
+	leader := nodes[1].Leader()
+	follower := leader%3 + 1
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	check(t, nodes[leader].Submit(ctx, f.mutation(t)))
+
+	// Serve /v3/view directly from the follower while concurrently bursting writes on the leader.
+	serverCert, _ := cert(t)
+	clientCert, cid := cert(t)
+	apiRoots := x509.NewCertPool()
+	apiRoots.AddCert(serverCert.Leaf)
+	apiRoots.AddCert(clientCert.Leaf)
+	api := &snapshot.API{
+		Store:   stores[follower],
+		Writer:  nodes[follower],
+		Viewers: map[[32]byte]w.ID{cid: f.provider},
+		Admins:  map[[32]byte]bool{cid: true},
+	}
+	apiPipe := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+	apiSrv := &http.Server{Handler: api, TLSConfig: consensus.TLS(serverCert, apiRoots)}
+	go apiSrv.ServeTLS(apiPipe, "", "")
+	defer apiSrv.Close()
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       apiPipe.dial,
+			TLSClientConfig:   consensus.TLS(clientCert, apiRoots),
+			ForceAttemptHTTP2: true,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	const burst = 12
+	writeErr := make(chan error, 1)
+	go func() {
+		for range burst {
+			if err := nodes[leader].Submit(ctx, f.mutation(t)); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+		writeErr <- nil
+	}()
+
+	// Hammer follower Barrier() and /v3/view concurrently during the write burst.
+	for i := range 20 {
+		bctx, bstop := context.WithTimeout(ctx, 2*time.Second)
+		err := nodes[follower].Barrier(bctx)
+		bstop()
+		if err != nil {
+			t.Fatalf("follower Barrier %d stalled under write burst: %v", i, err)
+		}
+		if i%4 == 0 {
+			req, err := http.NewRequestWithContext(ctx, "GET", "https://directory.example/v3/view?minimum_generation=1", nil)
+			check(t, err)
+			resp, err := httpClient.Do(req)
+			check(t, err)
+			if resp.StatusCode != 200 {
+				resp.Body.Close()
+				t.Fatalf("follower /v3/view returned %d under write burst", resp.StatusCode)
+			}
+			_, err = snapshot.Read(resp.Body, true)
+			resp.Body.Close()
+			check(t, err)
+		}
+	}
+	check(t, <-writeErr)
+	check(t, nodes[follower].Barrier(ctx))
+	if stores[follower].Generation() != uint64(burst+1) {
+		t.Fatalf("follower generation %d != %d after final Barrier", stores[follower].Generation(), burst+1)
+	}
 }
 
 func TestFraming(t *testing.T) {
@@ -417,11 +522,11 @@ func TestDirectoryReloadAndDiagnostics(t *testing.T) {
 	other, _ := cert(t)
 	roots.AddCert(other.Leaf)
 	p := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
-	srv := &http.Server{Handler: api, TLSConfig: cfg}
+	srv := &http.Server{Handler: api, TLSConfig: cfg.Clone()}
 	go srv.ServeTLS(p, "", "")
 	defer srv.Close()
 	for _, allowed := range []bool{true, false} {
-		c := cfg
+		c := cfg.Clone()
 		if !allowed {
 			c = consensus.TLS(other, roots)
 		}
