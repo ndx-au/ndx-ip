@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -25,23 +26,28 @@ type ServerConfig struct {
 	MaxConnections int
 }
 type Server struct {
+	trustMu     sync.Mutex
 	revision    uint64
 	mu          sync.Mutex
 	cfg         ServerConfig
+	trust       *compiledTrust
 	sessions    map[w.Nonce]*session
 	connections int
 	closed      bool
+	validCrypto atomic.Uint64
 }
 type session struct {
-	checkedAt, revision uint64
-	ws                  *websocket.Conn
-	grant               w.Record
-	fields              w.RelayGrant
-	handle              w.Nonce
-	queue               chan w.RelayFrame
-	second              uint64
-	packets             uint32
-	draining            bool
+	checkedAt, revision  uint64
+	validStart, validEnd uint64
+	verified             bool
+	ws                   *websocket.Conn
+	grant                w.Record
+	fields               w.RelayGrant
+	handle               w.Nonce
+	queue                chan w.RelayFrame
+	second               uint64
+	packets              uint32
+	draining             bool
 }
 
 func NewServer(c ServerConfig) (*Server, error) {
@@ -51,36 +57,72 @@ func NewServer(c ServerConfig) (*Server, error) {
 	if c.MaxConnections <= 0 {
 		c.MaxConnections = 1024
 	}
-	return &Server{cfg: c, revision: 1, sessions: map[w.Nonce]*session{}}, nil
+	compiled := c.Trust.compile(c.Network, c.Pin)
+	return &Server{cfg: c, trust: compiled, revision: 1, sessions: map[w.Nonce]*session{}}, nil
 }
 
-// SetTrust invalidates revoked sessions before returning. The caller must stop
-// mutating the supplied snapshot after publication.
+// SetTrust compiles and verifies the replacement snapshot outside s.mu, then
+// swaps it and disconnects invalidated sessions before returning.
 func (s *Server) SetTrust(t Trust) {
+	s.trustMu.Lock()
+	defer s.trustMu.Unlock()
+	compiled := t.compile(s.cfg.Network, s.cfg.Pin)
+	now := unix()
+	var drop []*websocket.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.cfg.Trust = t
+	s.trust = compiled
 	s.revision++
-	for _, p := range s.sessions {
-		if s.valid(p, unix()) != nil {
-			delete(s.sessions, p.handle)
-			p.ws.CloseNow()
+	for h, p := range s.sessions {
+		var vg verifiedGrant
+		var err error
+		if p.draining {
+			err = denied
+		} else if p.verified {
+			vg, err = compiled.revalidate(p.grant, now)
+		} else {
+			vg, err = compiled.authenticate(p.grant, now)
+			if err == nil {
+				p.verified = true
+			}
 		}
+		if err != nil {
+			delete(s.sessions, h)
+			if p.ws != nil {
+				drop = append(drop, p.ws)
+			}
+			continue
+		}
+		p.revision = s.revision
+		p.validStart, p.validEnd = vg.start, vg.end
+		p.checkedAt = now
+	}
+	s.mu.Unlock()
+	for _, ws := range drop {
+		ws.CloseNow()
 	}
 }
 func (s *Server) valid(p *session, now uint64) error {
 	if p.draining {
 		return denied
 	}
-	if p.checkedAt == now && p.revision == s.revision && s.revision != 0 {
+	if p.revision == s.revision && s.revision != 0 {
+		if now < p.validStart || now >= p.validEnd {
+			return denied
+		}
+		p.checkedAt = now
 		return nil
 	}
-	err := s.cfg.Trust.Check(p.grant, s.cfg.Network, s.cfg.Pin, now)
-	if err == nil {
-		p.checkedAt = now
-		p.revision = s.revision
+	s.validCrypto.Add(1)
+	vg, err := s.trust.authenticate(p.grant, now)
+	if err != nil {
+		return err
 	}
-	return err
+	p.verified = true
+	p.revision = s.revision
+	p.validStart, p.validEnd = vg.start, vg.end
+	p.checkedAt = now
+	return nil
 }
 func (s *Server) Close() error {
 	s.mu.Lock()
@@ -88,7 +130,9 @@ func (s *Server) Close() error {
 	s.closed = true
 	for h, p := range s.sessions {
 		delete(s.sessions, h)
-		p.ws.CloseNow()
+		if p.ws != nil {
+			p.ws.CloseNow()
+		}
 	}
 	return nil
 }
@@ -104,7 +148,9 @@ func (s *Server) Drain(delay uint64) {
 		select {
 		case p.queue <- control(6, uint64(1), delay):
 		default:
-			p.ws.CloseNow()
+			if p.ws != nil {
+				p.ws.CloseNow()
+			}
 		}
 	}
 }
@@ -172,12 +218,40 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := &session{ws: c, grant: raw[0], fields: g, queue: make(chan w.RelayFrame, 64)}
-	s.mu.Lock()
-	e = s.valid(p, unix())
-	if e == nil && !s.closed {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			e = denied
+			break
+		}
+		snap, rev := s.trust, s.revision
+		s.mu.Unlock()
+
+		now := unix()
+		vg, err := snap.authenticate(raw[0], now)
+		if err != nil {
+			e = denied
+			break
+		}
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			e = denied
+			break
+		}
+		if s.revision != rev {
+			s.mu.Unlock()
+			continue
+		}
+		p.verified = true
+		p.revision = rev
+		p.validStart, p.validEnd = vg.start, vg.end
+		p.checkedAt = now
 		// Transfer the scoped handle only for a live, authenticated renewal.
 		for _, old := range s.sessions {
-			if old.fields.Device == g.Device && bytes.Equal(old.fields.PoP.Data, g.PoP.Data) && old.grant.Body.End < p.grant.Body.End && s.valid(old, unix()) == nil {
+			if old.fields.Device == g.Device && bytes.Equal(old.fields.PoP.Data, g.PoP.Data) && old.grant.Body.End < p.grant.Body.End && s.valid(old, now) == nil {
 				p.handle = old.handle
 				p.second, p.packets = old.second, old.packets
 				old.draining = true
@@ -191,10 +265,10 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.sessions[p.handle] = p
-	} else {
-		e = denied
+		s.mu.Unlock()
+		e = nil
+		break
 	}
-	s.mu.Unlock()
 	if e != nil {
 		fail()
 		return
