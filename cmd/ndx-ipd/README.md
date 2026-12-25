@@ -20,6 +20,10 @@ local UDP and TCP listener. Configure split DNS for the selected suffix.
 ## Provision a network
 
 Use `--bootstrap` or its alias `--bundle` for the same private JSON file.
+Because `--bootstrap` contains `DirectorySeed`, `ndx-ipd` requires it to be a
+regular non-symlink file owned by the daemon UID with no group or other
+permission bits set (mode `0600`), and rejects unknown JSON fields or trailing
+tokens before creating `directory.db` or `raft.db`.
 The [bootstrap structure](main.go) uses Go JSON encoding. Byte slices use
 base64. Fixed-size IDs use byte arrays.
 

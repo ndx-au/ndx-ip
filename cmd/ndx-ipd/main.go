@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -47,7 +48,37 @@ type bootstrap struct {
 	Records           [][]byte
 }
 
-var invalid = errors.New("invalid directory configuration")
+var (
+	invalid          = errors.New("invalid directory configuration")
+	privateBootstrap = errors.New("private owner-only 0600 regular bootstrap file required")
+)
+
+func loadBootstrap(path string, expectedUID int) (bootstrap, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return bootstrap{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return bootstrap{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || !ok || int(stat.Uid) != expectedUID {
+		return bootstrap{}, privateBootstrap
+	}
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	var b bootstrap
+	if err := dec.Decode(&b); err != nil {
+		return bootstrap{}, invalid
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return bootstrap{}, invalid
+	}
+	return b, nil
+}
 
 func digest(s string) ([32]byte, error) {
 	raw, err := hex.DecodeString(s)
@@ -83,12 +114,11 @@ func run(ctx context.Context, args []string) error {
 	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "") {
 		return invalid
 	}
-	data, err := os.ReadFile(config)
+	b, err := loadBootstrap(config, os.Geteuid())
 	if err != nil {
 		return err
 	}
-	var b bootstrap
-	if json.Unmarshal(data, &b) != nil || b.Pin.OnlineMode != w.Mode(*mode) {
+	if b.Pin.OnlineMode != w.Mode(*mode) {
 		return invalid
 	}
 	ca := x509.NewCertPool()
