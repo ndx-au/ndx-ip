@@ -108,7 +108,10 @@ C1 reads send `GET /<service_name>` or a validated clean path with an empty body
 C2 writes require `POST`, a non-read action, `operation_id` (`X-Ndx-Operation-Id`), an optional JSON body up to 256 KiB, and signed C2 authorization.
 The broker rejects redirects as dial targets and never follows them.
 It limits each response body to 1 MiB and each call to 30 seconds.
-Policy failures return HTTP 403.
+Policy, authorization, replay, and revocation failures return HTTP 403.
+Size or nonce-capacity limits return HTTP 413 (`LIMIT`) and concurrency saturation returns HTTP 429 (`LIMIT`).
+Upstream transport or timeout failures return HTTP 502 (`UNAVAILABLE`), and stale or unavailable views return HTTP 503 (`STALE` or `UNAVAILABLE`).
+All error responses carry the plain-text wire error code in the body.
 
 ## Forward verified inbound requests
 

@@ -175,7 +175,7 @@ curl -sS --unix-socket /run/ndx-netd/ip.sock \
 <!-- ndx-ste-mode: description -->
 
 The JSON response contains `status`, `headers`, and base64-encoded `body`.
-Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the protocol error code in the response body.
+Every error response carries the plain-text protocol error code in the response body with a differentiated HTTP status: `403` for policy, authorization, replay, or revocation rejections (`DENIED`, `POLICY`, `REPLAY`, `REVOKED`, `TRUST`, `EQUIVOCATION`, `SCOPE`), `413` for size or nonce-capacity limits (`LIMIT`), `429` for concurrency-slot saturation (`LIMIT`), `502` for upstream transport or timeout failures (`UNAVAILABLE`), and `503` for stale or unavailable overlay state (`STALE`, `UNAVAILABLE`).
 
 ## Broker endpoints summary
 

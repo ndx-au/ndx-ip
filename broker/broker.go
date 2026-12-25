@@ -143,26 +143,47 @@ func (s *Server) consume(id string) bool {
 
 var denied = w.Fail(w.DENIED, "broker policy")
 
+type upstreamError struct{ err error }
+
+func (e upstreamError) Error() string { return e.err.Error() }
+func (e upstreamError) Unwrap() error { return e.err }
+
+func errorStatus(err error) (int, w.Code) {
+	var up upstreamError
+	if errors.As(err, &up) {
+		return http.StatusBadGateway, w.UNAVAILABLE
+	}
+	code := w.DENIED
+	if e, ok := errors.AsType[*w.Error](err); ok {
+		code = e.Code
+	}
+	switch code {
+	case w.UNAVAILABLE, w.STALE:
+		return http.StatusServiceUnavailable, code
+	case w.LIMIT:
+		return http.StatusRequestEntityTooLarge, code
+	default:
+		return http.StatusForbidden, code
+	}
+}
+
 func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	out.Header().Set("Cache-Control", "no-store")
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	default:
-		http.Error(out, "LIMIT", 429)
+		http.Error(out, "LIMIT", http.StatusTooManyRequests)
 		return
 	}
 	if r.URL.IsAbs() || r.URL.RawPath != "" {
-		http.Error(out, "POLICY", 403)
+		http.Error(out, "POLICY", http.StatusForbidden)
 		return
 	}
 	result, err := s.dispatch(out, r)
 	if err != nil {
-		code := w.DENIED
-		if e, ok := errors.AsType[*w.Error](err); ok {
-			code = e.Code
-		}
-		http.Error(out, code.String(), 403)
+		status, code := errorStatus(err)
+		http.Error(out, code.String(), status)
 		return
 	}
 	out.Header().Set("Content-Type", "application/json")
@@ -324,7 +345,10 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		return zero, err
+		if _, ok := errors.AsType[*w.Error](err); ok {
+			return zero, err
+		}
+		return zero, upstreamError{err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 == 3 || resp.ProtoMajor != 2 || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
@@ -332,7 +356,10 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return zero, err
+		if _, ok := errors.AsType[*w.Error](err); ok {
+			return zero, err
+		}
+		return zero, upstreamError{err: err}
 	}
 	if len(body) > maxBody {
 		return zero, w.Fail(w.LIMIT, "response")

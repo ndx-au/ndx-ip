@@ -29,6 +29,7 @@ import (
 	"github.com/ndx-au/ndx-ip/core/identity"
 	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/internal/testview"
 	"github.com/ndx-au/ndx-ip/overlay/service"
 	"github.com/ndx-au/ndx-ip/overlay/transport"
 )
@@ -470,4 +471,210 @@ func TestSocket(t *testing.T) {
 	l, err = ListenUnix(path, os.Geteuid())
 	check(t, err)
 	check(t, l.Close())
+}
+
+func TestBrokerHTTPStatusDifferentiation(t *testing.T) {
+	start := uint64(time.Now().Unix()) - 10
+	n, err := enrollment.Init(start)
+	check(t, err)
+	reader, err := n.Enroll("default", "reader", start)
+	check(t, err)
+	provider, err := n.Enroll("default", "provider", start)
+	check(t, err)
+	check(t, n.Grant("reader", "provider", start))
+	bundle, err := n.Build(start)
+	check(t, err)
+	a, b, err := os.Pipe()
+	check(t, err)
+	c, d, err := os.Pipe()
+	check(t, err)
+	open := func(i int, id, peer identity.DeviceID, bind *transport.LocalBind) *transport.Engine {
+		node := n.Nodes[i]
+		e, err := transport.Open(transport.Config{
+			Device: w.ID(id), WG: node.WG, TLS: node.TLS, Pin: n.Pin, Bind: bind,
+			Endpoints: map[w.ID]netip.AddrPort{w.ID(peer): bind.Endpoint()},
+		}, bundle)
+		check(t, err)
+		t.Cleanup(func() { e.Close() })
+		return e
+	}
+	e := open(0, reader, provider, transport.PipeBind(a, d))
+	peer := open(1, provider, reader, transport.PipeBind(c, b))
+	ref := service.ServiceRef{Provider: w.ID(provider), Name: "inventory", Action: "read", Protocol: 6, Port: 443, Class: 1}
+
+	pl, err := peer.Listen(ref)
+	check(t, err)
+	var mode atomic.Int32 // 1=oversized, 2=hang-until-ctx-timeout
+	srv := &http.Server{Handler: http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			_, _ = out.Write(make([]byte, maxBody+1))
+		case 2:
+			<-r.Context().Done()
+		default:
+			_, _ = io.WriteString(out, "ok")
+		}
+	})}
+	defer srv.Close()
+	go srv.Serve(pl)
+
+	s := New(e)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	inj := &injected{ch: make(chan net.Conn, 4)}
+	inj.ctx, inj.cancel = context.WithCancel(ctx)
+	go s.Serve(ctx, inj)
+	client := NewClientDialer(inj.dial)
+	defer client.Close()
+
+	assertHTTP := func(t *testing.T, req *http.Request, wantStatus int, wantCode w.Code) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != wantStatus || strings.TrimSpace(rec.Body.String()) != wantCode.String() {
+			t.Fatalf("got HTTP %d %q, want HTTP %d %q", rec.Code, strings.TrimSpace(rec.Body.String()), wantStatus, wantCode.String())
+		}
+	}
+	assertWireCode := func(t *testing.T, err error, want w.Code) {
+		t.Helper()
+		x, ok := errors.AsType[*w.Error](err)
+		if !ok || x.Code != want {
+			t.Fatalf("got error %v, want wire code %s", err, want)
+		}
+	}
+
+	t.Run("413-limit-oversized-response", func(t *testing.T) {
+		mode.Store(1)
+		raw, err := json.Marshal(inventory)
+		check(t, err)
+		req := httptest.NewRequest("POST", prefix+"call", bytes.NewReader(raw))
+		req.Header.Set(nonceHeader, s.issue())
+		assertHTTP(t, req, http.StatusRequestEntityTooLarge, w.LIMIT)
+		_, err = client.Call(ctx, inventory)
+		assertWireCode(t, err, w.LIMIT)
+	})
+
+	t.Run("502-upstream-timeout-and-transport-failure", func(t *testing.T) {
+		mode.Store(2)
+		raw, err := json.Marshal(inventory)
+		check(t, err)
+		callCtx, callCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer callCancel()
+		req := httptest.NewRequest("POST", prefix+"call", bytes.NewReader(raw)).WithContext(callCtx)
+		req.Header.Set(nonceHeader, s.issue())
+		assertHTTP(t, req, http.StatusBadGateway, w.UNAVAILABLE)
+
+		// Also verify broker.Client decodes 502 UNAVAILABLE cleanly.
+		// Give the client request enough budget to receive the 502 from a dropped upstream.
+		pl.Close()
+		srv.Close()
+		_, err = client.Call(ctx, inventory)
+		assertWireCode(t, err, w.UNAVAILABLE)
+	})
+
+	t.Run("413-limit-request-id-cap-and-429-slots", func(t *testing.T) {
+		// Saturate pending request IDs (1024).
+		s.mu.Lock()
+		savedPending := s.pending
+		s.pending = make(map[string]time.Time, 1024)
+		future := time.Now().Add(time.Minute)
+		for i := range 1024 {
+			s.pending[hex.EncodeToString([]byte{byte(i >> 8), byte(i)})] = future
+		}
+		s.mu.Unlock()
+		assertHTTP(t, httptest.NewRequest("GET", prefix+"identity", nil), http.StatusRequestEntityTooLarge, w.LIMIT)
+		_, err := client.Summary(ctx)
+		assertWireCode(t, err, w.LIMIT)
+		s.mu.Lock()
+		s.pending = savedPending
+		s.mu.Unlock()
+
+		// Saturate concurrency slots -> 429 LIMIT.
+		for range cap(s.slots) {
+			s.slots <- struct{}{}
+		}
+		assertHTTP(t, httptest.NewRequest("GET", prefix+"identity", nil), http.StatusTooManyRequests, w.LIMIT)
+		for range cap(s.slots) {
+			<-s.slots
+		}
+	})
+
+	t.Run("403-security-errors-preserved", func(t *testing.T) {
+		// POLICY on raw path
+		req := httptest.NewRequest("GET", prefix+"identity", nil)
+		req.URL.RawPath = prefix + "%69dentity"
+		assertHTTP(t, req, http.StatusForbidden, w.POLICY)
+
+		// REPLAY on missing/reused nonce
+		rawRef, err := json.Marshal(ref)
+		check(t, err)
+		req = httptest.NewRequest("POST", prefix+"verify", bytes.NewReader(rawRef))
+		req.Header.Set(nonceHeader, "nonexistent")
+		assertHTTP(t, req, http.StatusForbidden, w.REPLAY)
+
+		// DENIED on unknown service
+		badCall := inventory
+		badCall.ServiceName = "admin"
+		rawCall, err := json.Marshal(badCall)
+		check(t, err)
+		req = httptest.NewRequest("POST", prefix+"call", bytes.NewReader(rawCall))
+		req.Header.Set(nonceHeader, s.issue())
+		assertHTTP(t, req, http.StatusForbidden, w.DENIED)
+		_, err = client.Call(ctx, badCall)
+		assertWireCode(t, err, w.DENIED)
+
+		// REVOKED after revoking provider
+		check(t, n.Revoke(w.ID(provider)))
+		revBundle, err := n.Build(start + 1)
+		check(t, err)
+		check(t, e.ApplyRevocation(revBundle))
+		req = httptest.NewRequest("POST", prefix+"verify", bytes.NewReader(rawRef))
+		req.Header.Set(nonceHeader, s.issue())
+		assertHTTP(t, req, http.StatusForbidden, w.REVOKED)
+		_, err = client.Verify(ref)
+		assertWireCode(t, err, w.REVOKED)
+	})
+
+	t.Run("503-unavailable-when-inactive", func(t *testing.T) {
+		check(t, e.Close())
+		req := httptest.NewRequest("GET", prefix+"resolve?name="+owner, nil)
+		assertHTTP(t, req, http.StatusServiceUnavailable, w.UNAVAILABLE)
+		_, err := client.Resolve(ctx, owner)
+		assertWireCode(t, err, w.UNAVAILABLE)
+	})
+
+	t.Run("503-stale-when-view-expired", func(t *testing.T) {
+		p := testview.New(t)
+		at := uint64(time.Now().Unix())
+		// View valid for 2s (60s window starting at-58).
+		shortView := p.View(t, p.Reader, at-58)
+		r1, w1, err := os.Pipe()
+		check(t, err)
+		staleEngine, err := transport.OpenView(transport.Config{
+			Device: p.Reader, WG: p.Network.Nodes[0].WG, TLS: p.Network.Nodes[0].TLS,
+			Pin: p.Network.Pin, Bind: transport.PipeBind(r1, w1),
+		}, shortView)
+		check(t, err)
+		defer staleEngine.Close()
+
+		for uint64(time.Now().Unix()) < staleEngine.Snapshot().Expires() {
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		staleSrv := New(staleEngine)
+		rec := httptest.NewRecorder()
+		staleSrv.ServeHTTP(rec, httptest.NewRequest("GET", prefix+"identity", nil))
+		if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != w.STALE.String() {
+			t.Fatalf("stale identity got HTTP %d %q, want 503 STALE", rec.Code, strings.TrimSpace(rec.Body.String()))
+		}
+
+		// Verify broker.Client preserves w.STALE across HTTP 503.
+		staleInj := &injected{ch: make(chan net.Conn, 2)}
+		staleInj.ctx, staleInj.cancel = context.WithCancel(ctx)
+		go staleSrv.Serve(ctx, staleInj)
+		staleCli := NewClientDialer(staleInj.dial)
+		defer staleCli.Close()
+		_, err = staleCli.Summary(ctx)
+		assertWireCode(t, err, w.STALE)
+	})
 }
