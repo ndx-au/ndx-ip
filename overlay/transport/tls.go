@@ -114,8 +114,17 @@ func config(cert *certificateProvider, peer service.PeerIdentity, server bool, a
 	return c
 }
 
+const defaultHandshakeTimeout = 10 * time.Second
+
 func handshake(ctx context.Context, raw net.Conn, c *tls.Config, server bool) (*tls.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	return handshakeWithTimeout(ctx, raw, c, server, defaultHandshakeTimeout)
+}
+
+func handshakeWithTimeout(ctx context.Context, raw net.Conn, c *tls.Config, server bool, timeout time.Duration) (*tls.Conn, error) {
+	if timeout <= 0 {
+		timeout = defaultHandshakeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var stream *tls.Conn
 	if server {

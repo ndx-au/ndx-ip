@@ -36,21 +36,22 @@ type Config struct {
 }
 
 type Engine struct {
-	mu         sync.Mutex
-	pin        enrollment.Pin
-	persist    func(enrollment.Pin) error
-	local      admission.Peer
-	endpoints  map[w.ID]netip.AddrPort
-	cert       *certificateProvider
-	dev        *device.Device
-	stack      *netstack.Net
-	gate       *filter
-	table      *admission.Table
-	lifetime   context.Context
-	invalidate context.CancelFunc
-	sessions   map[*tracked]w.ID
-	timer      *time.Timer
-	closed     bool
+	mu               sync.Mutex
+	pin              enrollment.Pin
+	persist          func(enrollment.Pin) error
+	local            admission.Peer
+	endpoints        map[w.ID]netip.AddrPort
+	cert             *certificateProvider
+	dev              *device.Device
+	stack            *netstack.Net
+	gate             *filter
+	table            *admission.Table
+	lifetime         context.Context
+	invalidate       context.CancelFunc
+	sessions         map[*tracked]w.ID
+	timer            *time.Timer
+	closed           bool
+	handshakeTimeout time.Duration
 }
 
 var _ service.Overlay = (*Engine)(nil)
@@ -276,14 +277,20 @@ func (c *tracked) Close() error {
 }
 
 func (e *Engine) secure(ctx context.Context, raw net.Conn, lifetime context.Context, v *service.VerifiedService, server bool, alpn string) (net.Conn, error) {
+	stream, _, err := e.secureTracked(ctx, raw, lifetime, v, server, alpn)
+	return stream, err
+}
+
+func (e *Engine) secureTracked(ctx context.Context, raw net.Conn, lifetime context.Context, v *service.VerifiedService, server bool, alpn string) (net.Conn, *tracked, error) {
 	e.mu.Lock()
 	if lifetime.Err() != nil || e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil {
 		e.mu.Unlock()
 		raw.Close()
-		return nil, unavailable
+		return nil, nil, unavailable
 	}
 	c := &tracked{raw, e}
 	e.sessions[c] = v.Peer.Device
+	timeout := e.handshakeTimeout
 	e.mu.Unlock()
 	cfg := config(e.cert, v.Peer, server, alpn)
 	// Bind the exact approved capability to the TLS transcript.
@@ -299,10 +306,10 @@ func (e *Engine) secure(ctx context.Context, raw net.Conn, lifetime context.Cont
 	} else {
 		cfg.ServerName = name
 	}
-	stream, err := handshake(ctx, c, cfg, server)
+	stream, err := handshakeWithTimeout(ctx, c, cfg, server, timeout)
 	if err != nil {
 		c.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	e.mu.Lock()
 	_, active := e.sessions[c]
@@ -323,9 +330,26 @@ func (e *Engine) secure(ctx context.Context, raw net.Conn, lifetime context.Cont
 	e.mu.Unlock()
 	if err != nil {
 		c.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return stream, nil
+	return stream, c, nil
+}
+
+func (e *Engine) verifyQueued(c *tracked, lifetime context.Context, v *service.VerifiedService) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || lifetime.Err() != nil || e.table == nil || e.pin.Generation != v.Generation {
+		return false
+	}
+	if _, active := e.sessions[c]; !active {
+		return false
+	}
+	current, err := e.table.Authorize(v.Peer.Device, v.Ref, now())
+	if err != nil || !current.SameAuthority(*v) {
+		return false
+	}
+	*v = current
+	return true
 }
 
 func (e *Engine) Dial(ctx context.Context, ref service.ServiceRef) (net.Conn, service.VerifiedService, error) {
@@ -360,11 +384,56 @@ func (e *Engine) dial(ctx context.Context, ref service.ServiceRef, alpn string) 
 	return stream, v, nil
 }
 
+const (
+	defaultAcceptWorkers = 32
+	defaultAcceptQueue   = 32
+)
+
+type acceptedStream struct {
+	conn     net.Conn
+	track    *tracked
+	verified service.VerifiedService
+	lifetime context.Context
+}
+
 type listener struct {
 	net.Listener
-	engine *Engine
-	ref    service.ServiceRef
-	alpn   string
+	engine    *Engine
+	ref       service.ServiceRef
+	alpn      string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	sem       chan struct{}
+	ready     chan acceptedStream
+	done      chan struct{}
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+	errMu     sync.Mutex
+	err       error
+}
+
+func newListener(raw net.Listener, e *Engine, ref service.ServiceRef, alpn string, maxHandshakes, queueSize int) *listener {
+	if maxHandshakes <= 0 {
+		maxHandshakes = defaultAcceptWorkers
+	}
+	if queueSize <= 0 {
+		queueSize = defaultAcceptQueue
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &listener{
+		Listener: raw,
+		engine:   e,
+		ref:      ref,
+		alpn:     alpn,
+		ctx:      ctx,
+		cancel:   cancel,
+		sem:      make(chan struct{}, maxHandshakes),
+		ready:    make(chan acceptedStream, queueSize),
+		done:     make(chan struct{}),
+	}
+	go l.acceptLoop()
+	return l
 }
 
 func (e *Engine) Listen(ref service.ServiceRef) (service.Listener, error) {
@@ -390,11 +459,97 @@ func (e *Engine) listen(ref service.ServiceRef, alpn string) (service.Listener, 
 			if err != nil {
 				return nil, err
 			}
-			return &listener{l, e, ref, alpn}, nil
+			return newListener(l, e, ref, alpn, defaultAcceptWorkers, defaultAcceptQueue), nil
 		}
 	}
 	return nil, w.Fail(w.DENIED, "listener")
 }
+
+func (l *listener) acceptLoop() {
+	defer func() {
+		l.cancel()
+		l.wg.Wait()
+		for {
+			select {
+			case item := <-l.ready:
+				item.conn.Close()
+			default:
+				close(l.done)
+				return
+			}
+		}
+	}()
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			l.errMu.Lock()
+			l.err = err
+			l.errMu.Unlock()
+			return
+		}
+		if l.ctx.Err() != nil {
+			raw.Close()
+			return
+		}
+		t, lifetime := l.engine.SnapshotWithLifetime()
+		tcpAddr, ok := raw.RemoteAddr().(*net.TCPAddr)
+		if t == nil || lifetime == nil || !ok {
+			raw.Close()
+			continue
+		}
+		v, err := t.Incoming(tcpAddr.AddrPort().Addr(), l.ref, now())
+		if err != nil {
+			raw.Close()
+			continue
+		}
+		select {
+		case l.sem <- struct{}{}:
+		default:
+			raw.Close()
+			continue
+		}
+		l.wg.Add(1)
+		go func(raw net.Conn, lifetime context.Context, v service.VerifiedService) {
+			defer l.wg.Done()
+			defer func() { <-l.sem }()
+			hctx, hcancel := context.WithCancel(l.ctx)
+			stopLifetime := context.AfterFunc(lifetime, hcancel)
+			stream, track, err := l.engine.secureTracked(hctx, raw, lifetime, &v, true, l.alpn)
+			stopLifetime()
+			hcancel()
+			if err != nil {
+				return
+			}
+			select {
+			case l.ready <- acceptedStream{conn: stream, track: track, verified: v, lifetime: lifetime}:
+			case <-l.ctx.Done():
+				stream.Close()
+			case <-lifetime.Done():
+				stream.Close()
+			}
+		}(raw, lifetime, v)
+	}
+}
+
+func (l *listener) acceptErr() error {
+	l.errMu.Lock()
+	err := l.err
+	l.errMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return net.ErrClosed
+}
+
+func (l *listener) Close() error {
+	l.closeOnce.Do(func() {
+		l.cancel()
+		l.closeErr = l.Listener.Close()
+	})
+	<-l.done
+	return l.closeErr
+}
+
 func (l *listener) Accept() (net.Conn, error) {
 	stream, _, err := l.AcceptVerified()
 	return stream, err
@@ -402,22 +557,20 @@ func (l *listener) Accept() (net.Conn, error) {
 
 func (l *listener) AcceptVerified() (net.Conn, service.VerifiedService, error) {
 	for {
-		raw, err := l.Listener.Accept()
-		if err != nil {
-			return nil, service.VerifiedService{}, err
+		if l.ctx.Err() != nil {
+			<-l.done
+			return nil, service.VerifiedService{}, l.acceptErr()
 		}
-		t, lifetime := l.engine.SnapshotWithLifetime()
-		if t != nil {
-			v, err := t.Incoming(raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(), l.ref, now())
-			if err == nil {
-				stream, err := l.engine.secure(context.Background(), raw, lifetime, &v, true, l.alpn)
-				if err == nil {
-					return stream, v, nil
-				}
+		select {
+		case <-l.done:
+			return nil, service.VerifiedService{}, l.acceptErr()
+		case item := <-l.ready:
+			if l.ctx.Err() != nil || !l.engine.verifyQueued(item.track, item.lifetime, &item.verified) {
+				item.conn.Close()
 				continue
 			}
+			return item.conn, item.verified, nil
 		}
-		raw.Close()
 	}
 }
 
