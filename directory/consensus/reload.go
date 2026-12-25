@@ -35,8 +35,14 @@ func ReloadingTLS(cert, key string, roots *x509.CertPool) (*tls.Config, *Certifi
 }
 
 func (c *Certificates) NotAfterUnix() int64 {
+	if pair, err := c.get(); err == nil && pair != nil && pair.Leaf != nil {
+		return pair.Leaf.NotAfter.Unix()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.current == nil || c.current.Leaf == nil {
+		return 0
+	}
 	return c.current.Leaf.NotAfter.Unix()
 }
 

@@ -27,17 +27,22 @@ type Resolver struct {
 func (r Resolver) Discover(name string, now uint64) (Answer, error) { return r.lookup(name, now, true) }
 func (r Resolver) Lookup(name string, now uint64) (Answer, error)   { return r.lookup(name, now, false) }
 
+const maxStaleGrace = 300 * time.Second
+
 func (r Resolver) lookup(name string, now uint64, discovery bool) (Answer, error) {
 	t := r.Snapshot()
 	if t == nil {
 		return Answer{}, w.Fail(w.UNAVAILABLE, "no view")
 	}
 	grace := r.DNSStaleGrace
+	if grace < 0 || grace > maxStaleGrace {
+		return Answer{}, w.Fail(w.POLICY, "DNS configuration")
+	}
 	if grace == 0 {
-		grace = 72 * time.Hour
+		grace = maxStaleGrace
 	}
 	stale := t.Current(now) != nil
-	if stale && (!discovery || now < t.Expires() || grace < 0 || now-t.Expires() >= uint64(grace/time.Second)) {
+	if stale && (!discovery || now < t.Expires() || now-t.Expires() >= uint64(grace/time.Second)) {
 		return Answer{}, w.Fail(w.STALE, "expired view")
 	}
 	suffix := strings.TrimSuffix(r.Suffix, ".")
