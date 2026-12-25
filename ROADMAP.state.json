@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-25T22:12:42Z",
+  "reconciled_at": "2026-12-25T22:17:32Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "a757bcb10789013f0fc512f554c1e5bc04bed9227ab064310e12da9f47c7cfcd",
+  "roadmap_sha256": "98f3c568de0b9fca1816fd82f181bd11be4f872ca2e20b3995648f4bbf92f469",
   "phases": {
     "P00": {
       "milestone": "M0",
@@ -235,9 +235,101 @@
     "P10": {
       "milestone": "M5",
       "title": "Async overlay accept, daemon hygiene, and race/CLI test gates",
-      "status": "unplanned",
+      "status": "open",
       "complete": false,
-      "required_slices": []
+      "earliest_eligible_slice": "P10-S01",
+      "required_slices": [
+        {
+          "id": "P10-S01",
+          "title": "[P10-S01] Move Engine.secure() TLS handshakes onto bounded async workers in AcceptVerified",
+          "issue_number": 14,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/14",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T22:16:20Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S02",
+          "title": "[P10-S02] Enforce 0600, owner-UID, and DisallowUnknownFields validation on ndx-ipd --bootstrap",
+          "issue_number": 15,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/15",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T22:16:21Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S03",
+          "title": "[P10-S03] Make version.Version stampable via -ldflags -X and differentiate broker HTTP error statuses",
+          "issue_number": 16,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/16",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T22:16:23Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S04",
+          "title": "[P10-S04] Separate immutable key material from mutable pin.json in cmd/ndx-netd with backward-compatible migration",
+          "issue_number": 17,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/17",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T22:16:24Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S05",
+          "title": "[P10-S05] Add cmd/ndx-relay test suite and Linux CGO_ENABLED=1 race + fuzz-seed CI job",
+          "issue_number": 18,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/18",
+          "depends_on": [
+            "P10-S01",
+            "P10-S02",
+            "P10-S03",
+            "P10-S04"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T22:16:57Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S06",
+          "title": "[P10-S06] Integrated P10 phase-exit verification, cross-build gates, and known-bad controls",
+          "issue_number": 19,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/19",
+          "depends_on": [
+            "P10-S01",
+            "P10-S02",
+            "P10-S03",
+            "P10-S04",
+            "P10-S05"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T22:16:58Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": []
     },
     "P11": {
       "milestone": "M6",

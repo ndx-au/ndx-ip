@@ -175,6 +175,17 @@ Ship production operational tooling, structured telemetry, reproducible tagged s
 - **Exit gates** — Slow/stalled peer TCP connect test proves concurrent healthy peers still complete `AcceptVerified` within bounded latency; `ndx-ipd` refuses world-readable `0644` `--bootstrap`; `cmd/ndx-relay` tests, `go test -race ./...`, and `CGO_ENABLED=0` CI checks all pass with zero skips.
 - **Known-bad control** — A single stalled TCP peer holding open a connection before TLS `ClientHello` must not delay an independent peer's `AcceptVerified` beyond the target bound; passing a `0644` bootstrap file to `ndx-ipd` must fail closed before opening `directory.db`; introducing a deliberate data race in a control harness must fail the `-race` CI check.
 
+#### Workslice mappings
+
+| Slice ID | Issue | Outcome | Depends on |
+| --- | --- | --- | --- |
+| `P10-S01` | [#14](https://github.com/ndx-au/ndx-ip/issues/14) | Move `Engine.secure()` TLS handshakes onto bounded async workers in `AcceptVerified` | — |
+| `P10-S02` | [#15](https://github.com/ndx-au/ndx-ip/issues/15) | Enforce `0600`, owner-UID, and `DisallowUnknownFields` validation on `ndx-ipd --bootstrap` | — |
+| `P10-S03` | [#16](https://github.com/ndx-au/ndx-ip/issues/16) | Make `version.Version` stampable via `-ldflags -X` and differentiate `broker` HTTP error statuses | — |
+| `P10-S04` | [#17](https://github.com/ndx-au/ndx-ip/issues/17) | Separate immutable key material from mutable `pin.json` in `cmd/ndx-netd` with backward-compatible migration | — |
+| `P10-S05` | [#18](https://github.com/ndx-au/ndx-ip/issues/18) | Add `cmd/ndx-relay` test suite and Linux `CGO_ENABLED=1` race + fuzz-seed CI job | `P10-S01`, `P10-S02`, `P10-S03`, `P10-S04` |
+| `P10-S06` | [#19](https://github.com/ndx-au/ndx-ip/issues/19) | Integrated `P10` phase-exit verification, cross-build gates, and known-bad controls | `P10-S01`, `P10-S02`, `P10-S03`, `P10-S04`, `P10-S05` |
+
 ### P11 — Compacted authority checkpoints and dynamic `ndx-ipd` operations
 
 - **Milestone and entry conditions** — M6. P10 complete. External qualification: coordinate wire record format and conformance test vectors for compacted authority checkpoints with `NDX-Protocol-docs` (`v3.0-draft`) before finalizing wire serialization.
