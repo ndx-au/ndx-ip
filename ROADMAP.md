@@ -153,6 +153,17 @@ Ship production operational tooling, structured telemetry, reproducible tagged s
 - **Exit gates** — Regression tests prove online equivocation persists quarantine across restart, online local revocation tears down active HTTP/2 streams immediately, malformed `DRAIN` frames return `DENIED` with zero panic, Mode 2 follower `Barrier()` completes under burst load without 5s timeouts, and relay forwarding latency/throughput does not stall behind ML-DSA-87 verification.
 - **Known-bad control** — Skipping `e.block()`/`e.persist()` on online revocation/equivocation, sending a 0- or 1-element CBOR `DRAIN` payload, dropping a follower `ReadState` with `r.Index > n.applied`, or requesting stale discovery at `expires + 301s` must each fail their respective checks.
 
+#### Workslice mappings
+
+| Slice ID | Issue | Outcome | Depends on |
+| --- | --- | --- | --- |
+| `P09-S01` | [#8](https://github.com/ndx-au/ndx-ip/issues/8) | Enforce and persist online `EQUIVOCATION` quarantine and local-device `REVOKED` teardown | — |
+| `P09-S02` | [#9](https://github.com/ndx-au/ndx-ip/issues/9) | Harden `relay.Client` `DRAIN` frame bounds and add control-frame fuzz/unit tests | — |
+| `P09-S03` | [#11](https://github.com/ndx-au/ndx-ip/issues/11) | Pre-compile `relay.Trust` snapshot outside forwarding lock in `relay.Server` | `P09-S02` |
+| `P09-S04` | [#10](https://github.com/ndx-au/ndx-ip/issues/10) | Queue premature Raft `ReadStates`, deduplicate floor proposals, and fix `HTTPS` link client lifecycle | — |
+| `P09-S05` | [#12](https://github.com/ndx-au/ndx-ip/issues/12) | Align `overlay/resolver` 300s stale-grace cap and refresh `consensus.Certificates.NotAfterUnix()` | `P09-S04` |
+| `P09-S06` | [#13](https://github.com/ndx-au/ndx-ip/issues/13) | Integrated `P09` phase-exit verification, cross-build gates, and known-bad controls | `P09-S01`, `P09-S02`, `P09-S03`, `P09-S04`, `P09-S05` |
+
 ### P10 — Async overlay accept, daemon hygiene, and race/CLI test gates
 
 - **Milestone and entry conditions** — M5. P09 complete.

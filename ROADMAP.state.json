@@ -1,0 +1,256 @@
+{
+  "schema_version": "1.0",
+  "repository": "ndx-au/ndx-ip",
+  "reconciled_at": "2026-12-25T21:07:57Z",
+  "roadmap_path": "ROADMAP.md",
+  "roadmap_sha256": "a757bcb10789013f0fc512f554c1e5bc04bed9227ab064310e12da9f47c7cfcd",
+  "phases": {
+    "P00": {
+      "milestone": "M0",
+      "title": "Bootstrap Go module, CI, and boundary checks",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M000.001.bootstrap-go-module-and-boundaries.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; verified in docs/overhaul-audit.md."
+    },
+    "P01": {
+      "milestone": "M1",
+      "title": "Core wire codec, identity, authority, and PQ-agile signatures",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M001.001.core-crypto-conformance-and-ndxctl.md",
+        ".progress/fixes/F000001.qa-remediation-bundle-publication-and-ci.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; 54 conformance vectors verified in docs/overhaul-audit.md."
+    },
+    "P02": {
+      "milestone": "M1",
+      "title": "Capability/revocation evaluator and ndxctl Mode 0 tooling",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M001.001.core-crypto-conformance-and-ndxctl.md",
+        ".progress/fixes/F000001.qa-remediation-bundle-publication-and-ci.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption."
+    },
+    "P03": {
+      "milestone": "M2",
+      "title": "Embedded IPv6 WireGuard overlay and mandatory hybrid TLS",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M002.001.embedded-wireguard-overlay-and-mode0-demo.md",
+        ".progress/general/G000005.tcp-stream-service-transport.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption."
+    },
+    "P04": {
+      "milestone": "M2",
+      "title": "Mode 0 static Alpine proving demo and negative security gates",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M002.001.embedded-wireguard-overlay-and-mode0-demo.md",
+        ".progress/milestone/M002.002.verify-udp-demo-and-ste-readmes.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption."
+    },
+    "P05": {
+      "milestone": "M3",
+      "title": "Encrypted WSS relay (ndx-relay) and HybridBind",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M003.001.encrypted-wss-relay-and-hybrid-bind.md",
+        ".progress/milestone/M003.002.verify-relay-tcp-and-ste-readme.md",
+        ".progress/general/G000003.relay-directory-broker.md",
+        ".progress/general/G000006.netd-relay-and-stream-reconnect.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; security/operability audit defects tracked in M5-M6 (P09-P12)."
+    },
+    "P06": {
+      "milestone": "M3",
+      "title": "Mode 1/2 directory (ndx-ipd) and *.ndx.internal DNS",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M003.003.directory-raft-and-local-dns.md",
+        ".progress/milestone/M003.004.verify-p06-and-push.md",
+        ".progress/general/G000009.wave1-managed-online-lifecycle.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; Raft ReadStates/scaling/runtime audit defects tracked in M5-M6 (P09-P11)."
+    },
+    "P07": {
+      "milestone": "M4",
+      "title": "Out-of-process broker (ndx-netd)",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M004.001.out-of-process-broker-ndx-netd.md",
+        ".progress/milestone/M004.002.verify-unix-socket-broker.md",
+        ".progress/general/G000008.renewal-cert-refresh-and-pnx1-ingress.md",
+        ".progress/general/G000009.wave1-managed-online-lifecycle.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; separate-UID external qualification tracked in P13."
+    },
+    "P08": {
+      "milestone": "M4",
+      "title": "Strict PQ WireGuard transport (PQ_STRICT) qualification",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": [],
+      "notes": "Not yet composed into workslices; recommended after M5 (P09-P10) completes."
+    },
+    "P09": {
+      "milestone": "M5",
+      "title": "Online trust-pin enforcement, relay crash/lock fixes, and Raft ReadStates repair",
+      "status": "open",
+      "complete": false,
+      "earliest_eligible_slice": "P09-S01",
+      "required_slices": [
+        {
+          "id": "P09-S01",
+          "title": "[P09-S01] Enforce and persist online EQUIVOCATION quarantine and local-device REVOKED teardown",
+          "issue_number": 8,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/8",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T21:06:40Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S02",
+          "title": "[P09-S02] Harden relay.Client DRAIN frame bounds and add control-frame fuzz/unit tests",
+          "issue_number": 9,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/9",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T21:06:41Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S03",
+          "title": "[P09-S03] Pre-compile relay.Trust snapshot outside forwarding lock in relay.Server",
+          "issue_number": 11,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/11",
+          "depends_on": [
+            "P09-S02"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T21:07:11Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S04",
+          "title": "[P09-S04] Queue premature Raft ReadStates, deduplicate floor proposals, and fix HTTPS link client lifecycle",
+          "issue_number": 10,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/10",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T21:06:43Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S05",
+          "title": "[P09-S05] Align overlay/resolver 300s stale-grace cap and refresh consensus.Certificates.NotAfterUnix",
+          "issue_number": 12,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/12",
+          "depends_on": [
+            "P09-S04"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T21:07:12Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S06",
+          "title": "[P09-S06] Integrated P09 phase-exit verification, cross-build gates, and known-bad controls",
+          "issue_number": 13,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/13",
+          "depends_on": [
+            "P09-S01",
+            "P09-S02",
+            "P09-S03",
+            "P09-S04",
+            "P09-S05"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-25T21:07:33Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": []
+    },
+    "P10": {
+      "milestone": "M5",
+      "title": "Async overlay accept, daemon hygiene, and race/CLI test gates",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P11": {
+      "milestone": "M6",
+      "title": "Compacted authority checkpoints and dynamic ndx-ipd operations",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P12": {
+      "milestone": "M6",
+      "title": "Hot-reloadable ndx-relay and live-diffing overlay/transport",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P13": {
+      "milestone": "M7",
+      "title": "Structured observability, reproducible releases, and thin broker SDKs",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    }
+  },
+  "flags": {
+    "missing_mappings": [],
+    "closures_lacking_evidence": [],
+    "closed_not_planned": []
+  }
+}
