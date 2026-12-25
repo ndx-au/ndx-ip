@@ -1,22 +1,26 @@
 # ndx-ip Roadmap
 
-Plan revision: 2026-12-23. Product intent: [README.md](README.md). Workflow: [AGENTS.md](AGENTS.md). Session history: [.progress/README.md](.progress/README.md).
+Plan revision: 2026-12-25 (updated from 2026-12-23 baseline per [overhaul audit](docs/overhaul-audit.md)). Product intent: [README.md](README.md). Workflow: [AGENTS.md](AGENTS.md). Session history: [.progress/README.md](.progress/README.md).
 
 ## Scope and Exclusions
 
-- **In scope:** Standalone Apache-2.0 Go reference implementation of the **NDX-IP `v3.0-draft`** sovereign IPv6 overlay, capability-gated WireGuard networking SDK, encrypted WSS relay (`ndx-relay`), Mode 0/1/2 directory & `*.ndx.internal` DNS server (`ndx-ipd`), CLI (`ndxctl`), and optional out-of-process identity/transport broker (`ndx-netd`).
-- **Out of scope:** Proprietary application orchestration, commercial licensing/DRM, and LoRa/RF radio protocols.
+- **In scope:** Standalone Apache-2.0 Go reference implementation of the **NDX-IP `v3.0-draft`** sovereign IPv6 overlay, capability-gated WireGuard networking SDK, encrypted WSS relay (`ndx-relay`), Mode 0/1/2 directory & `*.ndx.internal` DNS server (`ndx-ipd`), CLI (`ndxctl`), out-of-process identity/transport broker & `PNX1` HTTP/2 ingress (`ndx-netd`), production operability/hardening, `PQ_STRICT` WireGuard PSK transport, and thin `/broker/v1/` client SDKs.
+- **Out of scope:** Proprietary application orchestration, commercial licensing/DRM, custom post-quantum key-exchange inventions, and LoRa/RF radio protocols.
+
+## Plan Changelog & Rationale
+
+- **2026-12-25 (Overhaul update — [docs/overhaul-audit.md](docs/overhaul-audit.md)):** Preserved all original Milestone (`M0`–`M4`) and Phase (`P00`–`P08`) IDs and historical scope. Recorded completion status for `P00`–`P07` (including Wave 1 managed online lifecycle and opt-in `PNX1` ingress landed in `.progress/general/G000008` and `G000009`). Refined `P08` to evaluate adopting an established pure-Go PQ-PSK provider (`cunicu.li/go-rosenpass` or standardized FIPS 203 ML-KEM WireGuard PSK) behind an internal boundary-checked interface. Added Milestones `M5`–`M7` (`P09`–`P13`) to remediate every Blocker, Major, and Minor audit finding before production Mode 1/2 and `ndx-relay` scale-out.
 
 ## Milestones
 
-### M0 — Repository Bootstrap & Dependency Guardrails
+### M0 — Repository Bootstrap & Dependency Guardrails (Implemented via `M000.001`)
 
 Establish the Go module (`github.com/ndx-au/ndx-ip`), package layout, `CGO_ENABLED=0` static build check, import-boundary guard, and GitHub Actions CI on `ubuntu-latest`.
 
 - **Phases:** P00
 - **Release criterion:** Static `CGO_ENABLED=0` build, `go test ./...`, `gofmt -l`, and package-boundary tests pass locally and in CI.
 
-### M1 — Core Verification Engine & Mode 0 CLI (`ndxctl`)
+### M1 — Core Verification Engine & Mode 0 CLI (`ndxctl`) (Implemented via `M001.001`, `F000001`)
 
 Implement canonical CBOR encoding/decoding, 256-bit genesis identity, algorithm-agile Ed25519 + ML-DSA-87 dual-signature verification, capability attenuation, monotonic revocation evaluation, pinned conformance vector verification, and `ndxctl` Mode 0 signed bundle + 2-of-3 recovery tooling.
 
@@ -24,7 +28,7 @@ Implement canonical CBOR encoding/decoding, 256-bit genesis identity, algorithm-
 - **Depends on:** M0
 - **Release criterion:** 100% pass rate on pinned `v3.0-draft` positive and negative conformance vectors; `ndxctl` generates verified Mode 0 bundles and round-trips 2-of-3 encrypted root recovery.
 
-### M2 — Embedded IPv6 Overlay & Mode 0 Proving Demo
+### M2 — Embedded IPv6 Overlay & Mode 0 Proving Demo (Implemented via `M002.001`–`002`, `G000005`)
 
 Implement `overlay/` (`wireguard-go` + `gvisor/netstack` RFC 4193 IPv6 ULA, capability-gated peer admission, stateful default-deny L4 service policy, mandatory hybrid PQ TLS 1.3 `X25519MLKEM768` / `SecP384r1MLKEM1024`, local resolver) and qualify the Mode 0 proving demo.
 
@@ -32,7 +36,7 @@ Implement `overlay/` (`wireguard-go` + `gvisor/netstack` RFC 4193 IPv6 ULA, capa
 - **Depends on:** M1
 - **Release criterion:** Two unprivileged static `CGO_ENABLED=0` Linux processes communicate over embedded IPv6 WireGuard + hybrid TLS in Mode 0 with zero public ports, unauthorized peers rejected, classical TLS fallback rejected, and revoked peers terminated.
 
-### M3 — Encrypted WSS Relay & Mode 1/2 Directory (`ndx-relay`, `ndx-ipd`)
+### M3 — Encrypted WSS Relay & Mode 1/2 Directory (`ndx-relay`, `ndx-ipd`) (Implemented via `M003.001`–`004`, `G000003`, `G000006`, `G000009`)
 
 Implement `relay/` (`ndx-relay.v1` WSS + `HybridBind` distinct relay endpoints) and `directory/` (Mode 1 single-node `ndx-ipd` + Mode 2 `etcd/raft` HA + `bbolt` + `miekg/dns` `*.ndx.internal` + scoped `PeerView` + streaming `ZoneDelta`).
 
@@ -40,13 +44,37 @@ Implement `relay/` (`ndx-relay.v1` WSS + `HybridBind` distinct relay endpoints) 
 - **Depends on:** M2
 - **Release criterion:** Outbound-only peers communicate via `ndx-relay` without exposing listeners; Mode 1 and 3-node Mode 2 clusters enforce monotonic revocation, forward-only rollbacks, `serve-stale` DNS vs fail-closed auth, and warm/cold resolver parity.
 
-### M4 — High-Assurance Broker (`ndx-netd`) & Strict PQ Transport Qualification
+### M4 — High-Assurance Broker (`ndx-netd`) & Strict PQ Transport Qualification (`P07` implemented via `M004.001`–`002`, `G000008`–`009`; `P08` open)
 
-Implement the separate-UID out-of-process `ndx-netd` identity/transport broker (plus optional host TUN/split-DNS proxy) and qualify an established WireGuard PQ-PSK provider for `PQ_STRICT` mode.
+Implement the separate-UID out-of-process `ndx-netd` identity/transport broker (plus opt-in `PNX1` HTTP/2 ingress and optional host TUN/split-DNS proxy) and qualify an established pure-Go WireGuard PQ-PSK provider for `PQ_STRICT` mode.
 
 - **Phases:** P07, P08
-- **Depends on:** M3
+- **Depends on:** M3 (recommended: complete M5 before closing P08)
 - **Release criterion:** Broker-isolated client authenticates services without access to identity/WireGuard private keys or unrestricted signing/dialing; `PQ_STRICT` blocks application traffic until verified PQ-PSK session activation.
+
+### M5 — Online Security & Concurrency Hardening (Audit Theme A)
+
+Eliminate all Blocker and high-risk Major security, crash, and concurrency defects identified in [docs/overhaul-audit.md](docs/overhaul-audit.md) across online pin enforcement, relay framing/locking, Raft read barriers, overlay accept paths, daemon secret hygiene, and race/fuzz CI coverage.
+
+- **Phases:** P09, P10
+- **Depends on:** M4 (P07)
+- **Release criterion:** Online equivocation and local-device revocation immediately tear down sessions and persist quarantine/revocation pins; `relay.Client` rejects malformed control frames without panicking; `relay.Server` validates sessions in `O(1)` outside global ML-DSA-87 verification; Raft `Barrier()` never drops premature `ReadStates`; `AcceptVerified` is immune to single-peer handshake stalling; `cmd/ndx-relay` tests and Linux `go test -race` pass in CI.
+
+### M6 — Day-2 Production Operability & Scale (Audit Theme B)
+
+Remove structural scaling cliffs and restart-only operational limits in Mode 1/2 directories, relays, and long-lived overlay daemons so fleets operate continuously across thousands of generations, dynamic peer enrollment, and credential rotation.
+
+- **Phases:** P11, P12
+- **Depends on:** M5
+- **Release criterion:** Cold sync succeeds in `O(1)` past 5,000+ generations via protocol-aligned compacted authority checkpoints; `ndx-ipd` derives viewers dynamically and updates relay handles without restart; `ndx-relay` hot-reloads TLS certificates and `relay.Trust` and drains cleanly; `Engine` updates peer endpoints and diffs WireGuard peers without dropping unrelated healthy streams.
+
+### M7 — Release Engineering, Observability & Multi-Language Broker SDKs (Audit Theme D)
+
+Ship production operational tooling, structured telemetry, reproducible tagged static releases, external multi-host/separate-UID qualification, and thin non-Go `/broker/v1/` clients validated against pinned protocol fixtures.
+
+- **Phases:** P13
+- **Depends on:** M6, M4 (P08)
+- **Release criterion:** Tagged static releases (`v0.1.0`+) publish reproducible checksums across all 7 targets with `-ldflags` stamped versions; all daemons emit structured `log/slog` logs and Prometheus metrics; external qualification passes across separate UIDs, multi-host NAT, and native BSD/macOS; thin broker clients pass `broker/testdata/protocol.json`.
 
 ## Phases
 
@@ -108,7 +136,61 @@ Implement the separate-UID out-of-process `ndx-netd` identity/transport broker (
 
 ### P08 — Strict PQ WireGuard transport (`PQ_STRICT`) qualification
 
-- **Milestone and entry conditions** — M4. P06 complete.
-- **Outcome and scope** — Integrate an established WireGuard PQ-PSK provider behind the admission controller's `PQ_STRICT` state machine so zero application traffic flows until a fresh PQ-established PSK session is active.
-- **Exit gates** — End-to-end `PQ_STRICT` integration test verifies PSK activation, rotation, and fail-closed blocking when the PQ-PSK provider is unavailable.
-- **Known-bad control** — Disabling the PQ-PSK provider under `PQ_STRICT` must block all application traffic rather than silently falling back to classical WireGuard.
+- **Milestone and entry conditions** — M4. P06 complete (recommended: P09–P10 complete first). External qualification: evaluate and pin an audited pure-Go PQ-PSK provider (`cunicu.li/go-rosenpass` or standardized FIPS 203 ML-KEM WireGuard PSK module) compatible with `CGO_ENABLED=0` across all 7 target platforms and allowlisted in `boundary_test.go`.
+- **Outcome and scope** — Integrate an established pure-Go WireGuard PQ-PSK provider behind an internal interface in `overlay/transport` and wire it into the admission controller's `PQ_STRICT` state machine so zero application traffic flows until a fresh PQ-established PSK session is active and rotating via `wireguard-go` (`IpcSet("preshared_key=...")`). Never invent a custom PQ key-exchange protocol. (Traceability: original M4 scope + [docs/overhaul-audit.md](docs/overhaul-audit.md) Theme C.)
+- **Exit gates** — End-to-end `PQ_STRICT` integration test verifies PSK activation, periodic rotation without dropping healthy streams, static `CGO_ENABLED=0` cross-builds across all 7 targets, and fail-closed blocking when the PQ-PSK provider is unavailable.
+- **Known-bad control** — Disabling or poisoning the PQ-PSK provider under `PQ_STRICT` must block all application traffic rather than silently falling back to classical WireGuard.
+
+### P09 — Online trust-pin enforcement, relay crash/lock fixes, and Raft `ReadStates` repair
+
+- **Milestone and entry conditions** — M5. P07 complete and [docs/overhaul-audit.md](docs/overhaul-audit.md) published. Sync local `main` with remote `origin/main` before opening workslice branches.
+- **Outcome and scope** — Remediate critical security, crash, and consensus correctness defects from Theme A:
+  - Propagate and persist `Pin.Quarantined`, `Pin.Conflicts`, and local-revocation generation updates on `EQUIVOCATION` and local-device `REVOKED` across `enrollment/online.go`, `overlay/admission.CompileView`, and `overlay/transport.{OpenView,ApplyView}`, calling `e.block()` immediately and rejecting subsequent `ApplyView` calls while quarantined (Audit Blocker #1).
+  - Add strict `len(parts) != 2` and reason/delay bounds validation in `relay/client.go` (`DRAIN` type-6 handling) plus fuzz/unit tests covering malformed control frames `1..6` (Audit Blocker #3).
+  - Queue premature `rd.ReadStates` (`r.Index > n.applied`) in `directory/consensus/node.go` until applied, deduplicate in-flight `proposeFloor()` proposals, check `h.clients.Load(to)` before allocating `http.Client`/`tls.Config` in `directory/consensus/link.go`, and close pooled clients on `Node.Close()` (Audit Major #4, Minor #11).
+  - Pre-compile and verify `relay.Trust` into an immutable indexed snapshot inside `Server.SetTrust` outside the global forwarding mutex `s.mu` so per-second session checks run in `O(1)` without blocking packet forwarding (Audit Major #5).
+  - Align `overlay/resolver.Resolver` default `DNSStaleGrace` to `300s` (rejecting `> 300s`) and refresh `consensus.Certificates.NotAfterUnix()` before reporting diagnostics (Audit Minor #9, #10).
+- **Exit gates** — Regression tests prove online equivocation persists quarantine across restart, online local revocation tears down active HTTP/2 streams immediately, malformed `DRAIN` frames return `DENIED` with zero panic, Mode 2 follower `Barrier()` completes under burst load without 5s timeouts, and relay forwarding latency/throughput does not stall behind ML-DSA-87 verification.
+- **Known-bad control** — Skipping `e.block()`/`e.persist()` on online revocation/equivocation, sending a 0- or 1-element CBOR `DRAIN` payload, dropping a follower `ReadState` with `r.Index > n.applied`, or requesting stale discovery at `expires + 301s` must each fail their respective checks.
+
+### P10 — Async overlay accept, daemon hygiene, and race/CLI test gates
+
+- **Milestone and entry conditions** — M5. P09 complete.
+- **Outcome and scope** — Complete Theme A hardening across daemon safety, ergonomics, and CI verification:
+  - Move `Engine.secure()` TLS handshakes off the synchronous `AcceptVerified` loop onto bounded concurrent workers feeding an accept queue so one stalled TCP peer cannot block other authorized peers (Audit Major #8a).
+  - Enforce `0600` + owner-UID + `DisallowUnknownFields` validation on `ndx-ipd --bootstrap` matching `ndx-netd` (Audit Major #7a).
+  - Change `internal/version.Version` from `const` to `var` for `-ldflags -X` stamping; map `broker` transient/limit errors (`UNAVAILABLE`, `STALE`, `LIMIT`, upstream timeout) to distinct HTTP statuses (`503`/`413`/`502`) while keeping wire error codes; separate immutable key material (`WG`, `TLS`, `RelaySeed`) from frequently rewritten `pin.json` in `ndx-netd` (Audit Minor #12).
+  - Add direct unit/integration tests for `cmd/ndx-relay` (lifting 0.0% coverage) and add a Linux `CGO_ENABLED=1 go test -race` + fuzz-corpus CI job in `.github/workflows/test.yml` while keeping the `CGO_ENABLED=0` static/socket/cross-build gates intact (Audit Major #6d, Gap #4).
+- **Exit gates** — Slow/stalled peer TCP connect test proves concurrent healthy peers still complete `AcceptVerified` within bounded latency; `ndx-ipd` refuses world-readable `0644` `--bootstrap`; `cmd/ndx-relay` tests, `go test -race ./...`, and `CGO_ENABLED=0` CI checks all pass with zero skips.
+- **Known-bad control** — A single stalled TCP peer holding open a connection before TLS `ClientHello` must not delay an independent peer's `AcceptVerified` beyond the target bound; passing a `0644` bootstrap file to `ndx-ipd` must fail closed before opening `directory.db`; introducing a deliberate data race in a control harness must fail the `-race` CI check.
+
+### P11 — Compacted authority checkpoints and dynamic `ndx-ipd` operations
+
+- **Milestone and entry conditions** — M6. P10 complete. External qualification: coordinate wire record format and conformance test vectors for compacted authority checkpoints with `NDX-Protocol-docs` (`v3.0-draft`) before finalizing wire serialization.
+- **Outcome and scope** — Eliminate Mode 1/2 scaling cliffs and startup-frozen directory state from Theme B:
+  - Implement protocol-aligned compacted `AuthorityCheckpoint` epoch snapshots in `core/`, `enrollment/online.go`, and `directory/state/store.go` so cold sync and reconnecting clients verify history in `O(1)` size and time past 4,096+ generations while preserving cumulative `Denied`, `Floors`, and tombstone proofs (Audit Blocker #2).
+  - Derive `snapshot.API.Viewers` dynamically from the active verified `IPNodeRecord` set instead of a static startup `bootstrap.json` map; add authenticated runtime management for short-lived relay handle `Mappings` and admin rotation without restarting `ndx-ipd` (Audit Major #7b).
+  - Qualify controlled Mode 2 `etcd/raft` voter replacement (`ConfChange` / static-to-managed membership migration) with documented runbook and backup/restore verification (Audit Gap #1).
+- **Exit gates** — Cold sync test at generation `5,000+` completes in bounded transfer size and latency with full revocation parity against a warm subscriber; enrolling a new device or updating relay handles works live on a running Mode 2 cluster without process restart.
+- **Known-bad control** — A compacted checkpoint omitting any historical `Denied` entry or lowering any stream `Floor` must fail verification with `ROLLBACK`; an unauthenticated or non-viewer SPKI attempting `/v3/stream` or mapping updates must fail with HTTP `403`.
+
+### P12 — Hot-reloadable `ndx-relay` and live-diffing `overlay/transport`
+
+- **Milestone and entry conditions** — M6. P10 complete (may run in parallel with P11; full dynamic relay-handle integration joins with P11).
+- **Outcome and scope** — Deliver zero-downtime day-2 relay and overlay lifecycle operations from Theme B & Theme C ergonomics:
+  - Wire `consensus.ReloadingTLS` (or shared atomic reloader), `SIGHUP`/atomic `--trust` reload calling `Server.SetTrust`, graceful `Drain(delay)` flush wait before `Server.Close()`, and authenticated `/diagnostics` into `cmd/ndx-relay` (Audit Major #6).
+  - Add `Engine.SetEndpoints` and `HybridBind.UpsertPeer` driven by verified views so `ndx-netd` and embedded SDK users can connect newly granted Mode 1/2 peers without restart; diff WireGuard peers on generation bumps so unaffected peers and active streams survive unrelated network mutations (Audit Major #8b, #8c).
+  - Evaluate and add optional per-`(capability, generation)` HTTP/2 connection pooling in `broker.Server` (preserving strict cross-capability isolation) and authenticated direct endpoint refresh/discovery probes in `HybridBind` (Audit Theme C ergonomics).
+- **Exit gates** — Live `ndx-relay` cert rotation and `SIGHUP` trust update revoke a targeted peer and admit a new peer without dropping unaffected relayed tunnels; SIGTERM transmits `DRAIN` frames before closing sockets; generation bump revoking Peer B leaves Peer A's active HTTP/2 stream uninterrupted while terminating Peer B immediately.
+- **Known-bad control** — Triggering a generation bump that revokes Peer B must still terminate Peer B's active stream immediately (proving peer diffing never leaks revoked sessions); rotating `ndx-relay` with a mismatched SPKI cert or invalid trust JSON must leave the valid active pair/trust intact and fail closed.
+
+### P13 — Structured observability, reproducible releases, and thin broker SDKs
+
+- **Milestone and entry conditions** — M7. P08, P11, and P12 complete. External qualification: multi-host NAT environment, two-account separate-UID Unix host, and native OpenBSD/FreeBSD/macOS test hosts.
+- **Outcome and scope** — Ship production operations, telemetry, release packaging, and cross-language broker adoption from Theme D:
+  - Add structured `log/slog` logging and Prometheus metrics endpoints across `ndx-ipd`, `ndx-relay`, and `ndx-netd` (session counts, handshake/renewal failures, Raft leader/applied index, relay forwarding drops, cert/grant expiry gauges).
+  - Configure reproducible tagged static releases (`v0.1.0`+) across all 7 targets with `-ldflags -X` version stamping, SHA-256 checksums, and systemd + OpenBSD/FreeBSD `rc.d` service unit templates.
+  - Execute and record external qualification drills: separate-UID `ndx-netd` against a live Mode 2 Raft failover, multi-host NAT traversal via `ndx-relay`, and native OpenBSD/FreeBSD/macOS socket suites.
+  - Publish thin non-Go `/broker/v1/` client libraries (Python and TypeScript, plus optional Rust) verified directly against `broker/testdata/protocol.json` and `ingress/phc/testdata/frames.json`.
+- **Exit gates** — Tagged release build produces verified static binaries (`readelf -d` / platform equivalent) with matching version output and checksums; Prometheus scrape and `slog` output cover all three daemons; all thin broker clients pass every positive and negative vector in `broker/testdata/protocol.json`; external qualification reports recorded in `.progress/`.
+- **Known-bad control** — Thin broker clients reusing an `Ndx-Request-Id` nonce, attempting a C2 write without `operation_id`, or targeting an unauthorized service must fail closed with `403` / `REPLAY` / `DENIED`; separate-UID unauthorized local user connecting to the broker socket must be rejected by kernel peer-credential verification.
