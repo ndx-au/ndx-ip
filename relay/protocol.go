@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"errors"
 	"time"
 
 	"github.com/coder/websocket"
@@ -16,7 +15,7 @@ import (
 const Subprotocol = "ndx-relay.v1"
 const ExporterLabel = "EXPORTER-NDX-v3-RelayProof"
 
-var denied = errors.New("relay: denied")
+var denied = w.Fail(w.DENIED, "relay")
 
 func unix() uint64 { return uint64(time.Now().Unix()) }
 func hybrid(cs tls.ConnectionState) error {

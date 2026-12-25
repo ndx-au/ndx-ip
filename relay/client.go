@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -126,12 +127,8 @@ func (c *Client) exchange(ctx context.Context, previous uint64) error {
 	if hello.Type != 1 {
 		return denied
 	}
-	var h []wRaw
-	if w.Decode(hello.Payload, &h) != nil {
-		return denied
-	}
-	var challenge w.ID
-	if len(h) != 3 || w.Decode(h[0], &challenge) != nil {
+	challenge, e := parseHello(hello.Payload)
+	if e != nil {
 		return denied
 	}
 	exp, e := exporter(resp.TLS)
@@ -153,10 +150,11 @@ func (c *Client) exchange(ctx context.Context, previous uint64) error {
 	if ready.Type != 3 {
 		return denied
 	}
-	var r []wRaw
-	if w.Decode(ready.Payload, &r) != nil || len(r) != 4 || w.Decode(r[0], &c.handle) != nil || w.Decode(r[1], &c.expires) != nil || c.expires <= previous || c.expires > grant.Body.End || c.expires <= unix() {
+	handle, expires, e := parseReady(ready.Payload)
+	if e != nil || expires <= previous || expires > grant.Body.End || expires <= unix() {
 		return denied
 	}
+	c.handle, c.expires = handle, expires
 	c.device, c.network = g.Device, g.Network
 	c.ws = ws
 	c.state = *resp.TLS
@@ -181,9 +179,14 @@ func (c *Client) Close() error {
 	return nil
 }
 func (c *Client) drop(ws *websocket.Conn) {
+	if ws == nil {
+		return
+	}
 	c.mu.Lock()
 	if c.ws == ws {
-		c.stop()
+		if c.stop != nil {
+			c.stop()
+		}
 		c.lastError = "relay disconnected"
 		c.ws = nil
 		c.handle = w.Nonce{}
@@ -246,6 +249,10 @@ func (c *Client) Receive(ctx context.Context) (w.Nonce, []byte, error) {
 			if ctx.Err() != nil {
 				return w.Nonce{}, nil, ctx.Err()
 			}
+			var wireErr *w.Error
+			if errors.As(e, &wireErr) {
+				return w.Nonce{}, nil, denied
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -254,27 +261,75 @@ func (c *Client) Receive(ctx context.Context) (w.Nonce, []byte, error) {
 		if !current {
 			continue
 		}
-		switch f.Type {
-		case 4:
-			return f.Handle, f.Payload, nil
-		case 6:
-			var parts []wRaw
-			var delay uint64
-			if w.Decode(f.Payload, &parts) != nil || w.Decode(parts[1], &delay) != nil {
-				c.drop(ws)
-				return w.Nonce{}, nil, denied
-			}
-			c.mu.Lock()
-			c.retry = time.Now().Add(time.Duration(delay) * time.Second)
-			c.mu.Unlock()
-			c.drop(ws)
-		case 5:
-			c.drop(ws)
-			return w.Nonce{}, nil, denied
-		default:
-			c.drop(ws)
-			return w.Nonce{}, nil, denied
+		if h, payload, done, err := c.handleFrame(ws, f); done {
+			return h, payload, err
 		}
+	}
+}
+
+func parseHello(payload []byte) (w.ID, error) {
+	var h []wRaw
+	var challenge w.ID
+	var maxDatagram, maxControl uint64
+	if w.Decode(payload, &h) != nil || len(h) != 3 ||
+		w.Decode(h[0], &challenge) != nil || challenge == (w.ID{}) ||
+		w.Decode(h[1], &maxDatagram) != nil || w.Decode(h[2], &maxControl) != nil ||
+		maxDatagram != 2048 || maxControl != 4096 {
+		return w.ID{}, denied
+	}
+	return challenge, nil
+}
+
+func parseReady(payload []byte) (w.Nonce, uint64, error) {
+	var r []wRaw
+	var handle w.Nonce
+	var expires, maxDatagram, maxControl uint64
+	if w.Decode(payload, &r) != nil || len(r) != 4 ||
+		w.Decode(r[0], &handle) != nil || handle == (w.Nonce{}) ||
+		w.Decode(r[1], &expires) != nil || expires == 0 ||
+		w.Decode(r[2], &maxDatagram) != nil || w.Decode(r[3], &maxControl) != nil ||
+		maxDatagram != 2048 || maxControl != 4096 {
+		return w.Nonce{}, 0, denied
+	}
+	return handle, expires, nil
+}
+
+func parseDrain(payload []byte) (uint64, error) {
+	var parts []wRaw
+	var reason, delay uint64
+	if w.Decode(payload, &parts) != nil || len(parts) != 2 ||
+		w.Decode(parts[0], &reason) != nil || w.Decode(parts[1], &delay) != nil ||
+		reason != 1 || delay < 1 || delay > 60 {
+		return 0, denied
+	}
+	return delay, nil
+}
+
+func (c *Client) handleFrame(ws *websocket.Conn, f w.RelayFrame) (w.Nonce, []byte, bool, error) {
+	switch f.Type {
+	case 4:
+		if f.Handle == (w.Nonce{}) || len(f.Payload) == 0 || len(f.Payload) > 2048 {
+			c.drop(ws)
+			return w.Nonce{}, nil, true, denied
+		}
+		return f.Handle, f.Payload, true, nil
+	case 6:
+		delay, err := parseDrain(f.Payload)
+		if err != nil {
+			c.drop(ws)
+			return w.Nonce{}, nil, true, denied
+		}
+		c.mu.Lock()
+		c.retry = time.Now().Add(time.Duration(delay) * time.Second)
+		c.mu.Unlock()
+		c.drop(ws)
+		return w.Nonce{}, nil, false, nil
+	case 5:
+		c.drop(ws)
+		return w.Nonce{}, nil, true, denied
+	default:
+		c.drop(ws)
+		return w.Nonce{}, nil, true, denied
 	}
 }
 
