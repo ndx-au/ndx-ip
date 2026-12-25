@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-25T22:17:32Z",
+  "reconciled_at": "2026-12-25T22:45:23Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "98f3c568de0b9fca1816fd82f181bd11be4f872ca2e20b3995648f4bbf92f469",
   "phases": {
@@ -235,9 +235,9 @@
     "P10": {
       "milestone": "M5",
       "title": "Async overlay accept, daemon hygiene, and race/CLI test gates",
-      "status": "open",
+      "status": "in_progress",
       "complete": false,
-      "earliest_eligible_slice": "P10-S01",
+      "earliest_eligible_slice": "P10-S06",
       "required_slices": [
         {
           "id": "P10-S01",
@@ -245,11 +245,13 @@
           "issue_number": 14,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/14",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-25T22:16:20Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:44:57Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/14#issuecomment-8078243157"
+          ],
           "blocking_evidence": []
         },
         {
@@ -258,11 +260,13 @@
           "issue_number": 15,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/15",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-25T22:16:21Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:00Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/15#issuecomment-8078243959"
+          ],
           "blocking_evidence": []
         },
         {
@@ -271,11 +275,13 @@
           "issue_number": 16,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/16",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-25T22:16:23Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:03Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/16#issuecomment-8078244864"
+          ],
           "blocking_evidence": []
         },
         {
@@ -284,11 +290,13 @@
           "issue_number": 17,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/17",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-25T22:16:24Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:06Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/17#issuecomment-8078245836"
+          ],
           "blocking_evidence": []
         },
         {
@@ -302,11 +310,13 @@
             "P10-S03",
             "P10-S04"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-25T22:16:57Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:09Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8078246719"
+          ],
           "blocking_evidence": []
         },
         {
@@ -323,9 +333,11 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-25T22:16:58Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "updated_at": "2026-12-25T22:45:11Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8078247726"
+          ],
           "blocking_evidence": []
         }
       ],
