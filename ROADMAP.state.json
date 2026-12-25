@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-25T21:55:45Z",
+  "reconciled_at": "2026-12-25T22:12:42Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "a757bcb10789013f0fc512f554c1e5bc04bed9227ab064310e12da9f47c7cfcd",
   "phases": {
@@ -124,9 +124,9 @@
     "P09": {
       "milestone": "M5",
       "title": "Online trust-pin enforcement, relay crash/lock fixes, and Raft ReadStates repair",
-      "status": "awaiting_independent_verification",
-      "complete": false,
-      "earliest_eligible_slice": "P09-S06",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
       "required_slices": [
         {
           "id": "P09-S01",
@@ -219,12 +219,13 @@
             "P09-S04",
             "P09-S05"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-25T21:55:25Z",
-          "comments_count": 1,
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:12:35Z",
+          "comments_count": 2,
           "verification_evidence": [
-            "https://github.com/ndx-au/ndx-ip/issues/13#issuecomment-8077336862"
+            "https://github.com/ndx-au/ndx-ip/issues/13#issuecomment-8077336862",
+            "https://github.com/ndx-au/ndx-ip/issues/13#issuecomment-8077653111"
           ],
           "blocking_evidence": []
         }
