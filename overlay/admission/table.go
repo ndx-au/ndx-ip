@@ -62,13 +62,25 @@ func CompileView(pin *enrollment.Pin, raw [][]byte, local w.ID, now uint64) (*Ta
 	next := *pin
 	records, err := enrollment.VerifyView(&next, raw, local, now)
 	if err != nil {
+		var issue *w.Error
+		if errors.As(err, &issue) && issue.Code == w.EQUIVOCATION {
+			pin.Quarantined = true
+			if next.Conflicts != nil {
+				pin.Conflicts = next.Conflicts
+			}
+		}
 		return nil, err
 	}
 	t, err := compile(&next, records, local, now)
 	if err == nil {
 		*pin = next
+		return t, nil
 	}
-	return t, err
+	var issue *w.Error
+	if errors.As(err, &issue) && issue.Code == w.REVOKED {
+		*pin = next
+	}
+	return nil, err
 }
 
 func (t *Table) Generation() uint64 { return t.generation }

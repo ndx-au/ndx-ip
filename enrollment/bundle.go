@@ -28,6 +28,7 @@ type evidence struct {
 	byKind   map[w.Kind][]w.ID
 	routes   map[w.ID]w.Routes
 	visible  map[w.ID]w.IDs
+	sites    w.IDs
 }
 
 func readEvidence(raws [][]byte, pin Pin, now uint64) (*evidence, error) {
@@ -118,6 +119,7 @@ func (e *evidence) verifyObjects(now uint64) error {
 			}
 			paths[s.Subnet] = p
 			siteIDs[s.Subnet] = w.IDs{id, s.Cert, p.Cert.Operator}
+			e.sites = append(e.sites, siteIDs[s.Subnet]...)
 			for _, x := range siteIDs[s.Subnet] {
 				used[x] = true
 			}

@@ -24,8 +24,15 @@ type Zone struct {
 
 var regression = w.Fail(w.ROLLBACK, "directory history")
 
-func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
-	if p.Quarantined || (p.OnlineMode != 1 && p.OnlineMode != 2) || now < p.VerifiedAt {
+func online(raw [][]byte, pin *Pin, now uint64) (*Zone, error) {
+	if pin == nil {
+		return nil, invalid
+	}
+	if pin.Quarantined {
+		return nil, w.Fail(w.EQUIVOCATION, "quarantined signer")
+	}
+	p := *pin
+	if (p.OnlineMode != 1 && p.OnlineMode != 2) || now < p.VerifiedAt {
 		return nil, invalid
 	}
 	e, err := readMode(raw, p, now, p.OnlineMode)
@@ -50,7 +57,7 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 				return nil, err
 			}
 			if r.Body.Sequence == p.Generation && p.Checkpoint != (w.ID{}) && id != p.Checkpoint {
-				return nil, regression
+				return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
 			}
 		}
 		for _, id := range chain[:len(chain)-1] {
@@ -75,7 +82,13 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 		p.Checkpoint = chain[len(chain)-2]
 		p.Generation = gen - 1
 	}
-	if gen < max(p.Generation, uint64(e.manifest.Minimum)) || (gen == 1) != (c.Previous == w.Optional{}) || (p.Checkpoint != (w.ID{}) && (gen > p.Generation+1 || gen == p.Generation && cid != p.Checkpoint)) {
+	if p.Checkpoint != (w.ID{}) && gen == p.Generation && cid != p.Checkpoint {
+		if err = e.root.Verify(cp, now); err != nil {
+			return nil, err
+		}
+		return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
+	}
+	if gen < max(p.Generation, uint64(e.manifest.Minimum)) || (gen == 1) != (c.Previous == w.Optional{}) || (p.Checkpoint != (w.ID{}) && gen > p.Generation+1) {
 		return nil, regression
 	}
 	// Recheck coverage even for a renewal at an already accepted position.
@@ -116,6 +129,9 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 	}
 	p.Conflicts = maps.Clone(p.Conflicts)
 	if err = e.continuity(&p, now); err != nil {
+		if p.Conflicts != nil {
+			pin.Conflicts = p.Conflicts
+		}
 		return nil, err
 	}
 	p.ManifestID = e.byKind[32][0]
@@ -129,7 +145,7 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 // VerifyZone validates a complete replacement, including all archival
 // tombstones. New submissions always advance the signed authority checkpoint.
 func VerifyZone(raw [][]byte, p Pin, now uint64) (*Zone, error) {
-	z, err := online(raw, p, now)
+	z, err := online(raw, &p, now)
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +160,12 @@ func VerifyZone(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 func (z *Zone) view(dev w.ID) (w.PeerView, error) {
 	rows, ok := z.graph.routes[dev]
 	if !ok {
+		if slices.Contains(z.Pin.Denied, dev) {
+			ids := append(slices.Clone(z.graph.sites), z.graph.byKind[32][0], z.Pin.Checkpoint)
+			ids = append(ids, z.graph.byKind[10]...)
+			ids = slices.Compact(sorted(ids))
+			return w.PeerView{Network: z.Pin.Network, Viewer: dev, Generation: w.Positive(z.Pin.Generation), Checkpoint: z.Pin.Checkpoint, Objects: ids}, nil
+		}
 		return w.PeerView{}, w.Fail(w.DENIED, "unknown viewer")
 	}
 	ids := sorted(append(slices.Clone(z.graph.visible[dev]), z.Pin.Checkpoint))
@@ -245,7 +267,10 @@ func (z *Zone) Publish(key crypto.KeyPair, dev w.ID, now uint64, prev Cursor, ma
 
 // VerifyView authenticates the staged transfer before advancing any floors.
 func VerifyView(pin *Pin, raw [][]byte, dev w.ID, now uint64) (map[w.ID]w.Record, error) {
-	z, err := online(raw, *pin, now)
+	if pin == nil {
+		return nil, invalid
+	}
+	z, err := online(raw, pin, now)
 	if err != nil {
 		return nil, err
 	}

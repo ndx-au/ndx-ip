@@ -72,7 +72,13 @@ func Open(c Config, bundle []byte) (*Engine, error) {
 }
 
 func OpenView(c Config, raw [][]byte) (*Engine, error) {
+	last := c.Pin.Last
 	t, err := admission.CompileView(&c.Pin, raw, c.Device, now())
+	if err != nil && c.Persist != nil && (c.Pin.Quarantined || c.Pin.Last != last) {
+		if saveErr := c.Persist(c.Pin); saveErr != nil {
+			return nil, saveErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -422,9 +428,21 @@ func (e *Engine) ApplyView(raw [][]byte) error {
 	if e.closed {
 		return net.ErrClosed
 	}
+	if e.pin.Quarantined {
+		return w.Fail(w.EQUIVOCATION, "quarantined")
+	}
 	pin := e.pin
 	t, err := admission.CompileView(&pin, raw, e.local.Device, now())
 	if err != nil {
+		if pin.Quarantined || pin.Last != e.pin.Last {
+			e.block()
+			e.pin = pin
+			if e.persist != nil {
+				if saveErr := e.persist(pin); saveErr != nil {
+					return saveErr
+				}
+			}
+		}
 		return err
 	}
 	if pin.Last == e.pin.Last && e.table != nil {
