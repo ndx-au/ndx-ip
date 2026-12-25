@@ -152,19 +152,74 @@ func configureRelay(ctx context.Context, s state, cfg *transport.Config, dial di
 	return hb, nil
 }
 
-func save(path string, s state) error {
+var (
+	errInvalidPin = errors.New("invalid pin")
+	errPrivatePin = errors.New("private owner-only 0600 regular pin.json file required")
+)
+
+func pinFilePath(statePath string) string {
+	return filepath.Join(filepath.Dir(statePath), "pin.json")
+}
+
+func loadPin(pinPath string, base enrollment.Pin, expectedUID int) (enrollment.Pin, bool, error) {
+	f, err := os.OpenFile(pinPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return base, false, nil
+		}
+		return enrollment.Pin{}, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return enrollment.Pin{}, false, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || !ok || int(stat.Uid) != expectedUID {
+		return enrollment.Pin{}, false, errPrivatePin
+	}
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	var loaded enrollment.Pin
+	if err := dec.Decode(&loaded); err != nil {
+		return enrollment.Pin{}, false, errInvalidPin
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return enrollment.Pin{}, false, errInvalidPin
+	}
+	if loaded.Network != base.Network ||
+		loaded.Authority != base.Authority ||
+		loaded.OnlineMode != base.OnlineMode ||
+		loaded.Prefix != base.Prefix ||
+		loaded.Directory != base.Directory {
+		return enrollment.Pin{}, false, errInvalidPin
+	}
+	if loaded.Generation < base.Generation ||
+		loaded.Manifest < base.Manifest ||
+		loaded.ViewSequence < base.ViewSequence ||
+		(base.Quarantined && !loaded.Quarantined) ||
+		(loaded.Generation == base.Generation && base.Last != (w.ID{}) && loaded.Last == (w.ID{})) {
+		return enrollment.Pin{}, false, w.Fail(w.ROLLBACK, "pin regression")
+	}
+	return loaded, true, nil
+}
+
+func savePin(path string, p enrollment.Pin) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	f, err := os.CreateTemp(dir.Name(), ".state-")
+	f, err := os.CreateTemp(dir.Name(), ".pin-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err = json.NewEncoder(f).Encode(s); err == nil {
-		err = f.Sync()
+	if err = f.Chmod(0600); err == nil {
+		if err = json.NewEncoder(f).Encode(p); err == nil {
+			err = f.Sync()
+		}
 	}
 	if e := f.Close(); err == nil {
 		err = e
@@ -248,12 +303,16 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	pinPath := pinFilePath(*path)
+	pin, _, err := loadPin(pinPath, s.Pin, os.Geteuid())
+	if err != nil {
+		return err
+	}
 	cfg := transport.Config{
-		Device: w.ID(id), WG: s.WG, TLS: s.TLS, Pin: s.Pin, Port: s.Port,
+		Device: w.ID(id), WG: s.WG, TLS: s.TLS, Pin: pin, Port: s.Port,
 		Endpoints: map[w.ID]netip.AddrPort{},
 		Persist: func(p enrollment.Pin) error {
-			s.Pin = p
-			return save(*path, s)
+			return savePin(pinPath, p)
 		},
 	}
 	for peer, ep := range s.Endpoints {

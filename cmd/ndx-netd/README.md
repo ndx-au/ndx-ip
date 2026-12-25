@@ -23,8 +23,10 @@ Processes with the same UID can read the same private files.
 
 ## Device state
 
-The enrollment system supplies these fields for one device.
-The daemon saves the updated trust pin in the same file before activation.
+The enrollment system supplies these fields for one device in `--state`.
+The daemon treats `--state` as immutable after startup and never rewrites private key material (`WG`, `TLS`, `RelaySeed`).
+Instead, it atomically persists updated `enrollment.Pin` trust state to a sibling `pin.json` file (mode `0600`) in the same `0700` state directory before activation.
+Legacy deployments without `pin.json` initialize from `Pin` inside `--state` and migrate automatically to `pin.json` on first persist.
 
 | Field | Value |
 | --- | --- |

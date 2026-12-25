@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -177,6 +178,11 @@ func TestIngressDaemon(t *testing.T) {
 			provider := f.n.Nodes[1]
 			statePath := filepath.Join(f.dir, "state")
 			check(t, save(statePath, state{DeviceID: f.b.String(), WG: provider.WG, TLS: provider.TLS, Pin: f.n.Pin, Port: addr.Port()}))
+			origStateBytes, err := os.ReadFile(statePath)
+			check(t, err)
+			origStateInfo, err := os.Stat(statePath)
+			check(t, err)
+			origStateIno := origStateInfo.Sys().(*syscall.Stat_t).Ino
 			file := filepath.Join(f.dir, "bundle")
 			check(t, os.WriteFile(file, bundle, 0600))
 			args := []string{"serve", "--state", statePath, "--bundle", file}
@@ -234,20 +240,34 @@ func TestIngressDaemon(t *testing.T) {
 				return
 			}
 			if mode == "ingress" {
-				// Wait for the persisted pin before initiating the first UDP handshake.
+				// Wait for the persisted pin in sibling pin.json before initiating the first UDP handshake.
+				pinPath := pinFilePath(statePath)
 				for {
-					raw, err := os.ReadFile(statePath)
-					check(t, err)
-					var current state
-					check(t, json.Unmarshal(raw, &current))
-					if current.Pin.Last != (w.ID{}) {
-						break
+					raw, err := os.ReadFile(pinPath)
+					if err == nil {
+						var current enrollment.Pin
+						check(t, json.Unmarshal(raw, &current))
+						if current.Last != (w.ID{}) {
+							break
+						}
+					} else if !os.IsNotExist(err) {
+						t.Fatal(err)
 					}
 					select {
 					case <-ctx.Done():
 						t.Fatal("pin not persisted")
 					case <-time.After(10 * time.Millisecond):
 					}
+				}
+				// Verify --state remained untouched while pin.json persisted.
+				afterBytes, err := os.ReadFile(statePath)
+				check(t, err)
+				afterInfo, err := os.Stat(statePath)
+				check(t, err)
+				if string(afterBytes) != string(origStateBytes) ||
+					!afterInfo.ModTime().Equal(origStateInfo.ModTime()) ||
+					afterInfo.Sys().(*syscall.Stat_t).Ino != origStateIno {
+					t.Fatal("--state file modified during ingress startup")
 				}
 			}
 			reader := f.n.Nodes[0]

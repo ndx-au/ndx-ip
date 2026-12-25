@@ -81,7 +81,7 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
 
 <!-- ndx-ste-mode: description -->
 
-`ndx-netd` saves updated trust pins back into `device.json` atomically before activating a new view.
+`ndx-netd` treats `device.json` as immutable after startup (never rewriting `WG`, `TLS`, or `RelaySeed` private keys) and atomically persists updated `enrollment.Pin` trust state to sibling `pin.json` (`0600`) in the same `0700` state directory before activating a new view. Legacy deployments without `pin.json` initialize from `Pin` in `device.json` and migrate automatically on first persist.
 Online mode uses `snapshot.Supervisor` to rotate across `Streams` on disconnect or after 50 seconds without a complete update, enforcing the persisted `minimum_generation` floor while expired views fail closed.
 Note: `Streams` replaces the removed singular `Stream` field.
 On permanent trust, revocation, rollback, or quarantine failures, `ndx-netd` stops immediately.
