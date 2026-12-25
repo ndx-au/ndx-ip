@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -12,7 +13,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -29,15 +32,21 @@ func id(s string) (w.ID, error) {
 	}
 	return w.ID(b), nil
 }
-func run(args []string) error {
+
+func run(ctx context.Context, args []string) error {
+	return runWith(ctx, args, os.Stdout, nil)
+}
+
+func runWith(ctx context.Context, args []string, out io.Writer, onListen func(net.Addr)) error {
 	if len(args) == 1 && args[0] == "--version" {
-		fmt.Println("ndx-relay", version.Version)
+		fmt.Fprintln(out, "ndx-relay", version.Version)
 		return nil
 	}
 	if len(args) == 0 || args[0] != "serve" {
 		return errors.New("usage: ndx-relay --version | serve --listen :8443 --tls-cert FILE --tls-key FILE --pin HEX --network HEX --trust FILE")
 	}
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
 	listen := f.String("listen", ":8443", "TCP listen address")
 	certPath := f.String("tls-cert", "", "PEM server certificate")
 	keyPath := f.String("tls-key", "", "PEM server key")
@@ -81,6 +90,10 @@ func run(args []string) error {
 	if e = dec.Decode(&trust); e != nil {
 		return e
 	}
+	var extra any
+	if e = dec.Decode(&extra); !errors.Is(e, io.EOF) {
+		return errors.New("trailing data in trust file")
+	}
 	server, e := relay.NewServer(relay.ServerConfig{Network: network, Pin: pin, Trust: trust, MaxConnections: *limit})
 	if e != nil {
 		return e
@@ -91,14 +104,26 @@ func run(args []string) error {
 		return e
 	}
 	defer l.Close()
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(stop)
-	go func() { <-stop; server.Drain(1); server.Close(); l.Close() }()
-	return server.Serve(l, cert)
+	if onListen != nil {
+		onListen(l.Addr())
+	}
+	stop := context.AfterFunc(ctx, func() {
+		server.Drain(1)
+		server.Close()
+		l.Close()
+	})
+	defer stop()
+	err := server.Serve(l, cert)
+	if ctx.Err() != nil && (err == nil || errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed)) {
+		return nil
+	}
+	return err
 }
+
 func main() {
-	if e := run(os.Args[1:]); e != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if e := run(ctx, os.Args[1:]); e != nil && !errors.Is(e, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)
 	}
