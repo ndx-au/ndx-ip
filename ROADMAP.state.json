@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T07:19:23Z",
+  "reconciled_at": "2026-12-26T07:31:40Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "db4d627e5137d0d3a82b596f2c58b4728089c255baa766656b477ee66cf0c396",
   "phases": {
@@ -791,8 +791,8 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T07:18:51Z",
-          "comments_count": 3,
+          "updated_at": "2026-12-26T07:31:06Z",
+          "comments_count": 4,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8086684133",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51909784955",
@@ -801,18 +801,21 @@
             "https://github.com/ndx-au/ndx-ip/actions/runs/51909984656",
             "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087453868",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51913903783",
-            "https://github.com/ndx-au/ndx-ip/actions/runs/51913909444"
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913909444",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51914650314",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51914654613",
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087665871"
           ],
           "blocking_evidence": [
-            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087120460"
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087120460",
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087665871"
           ]
         }
       ],
       "flags": [
-        "awaiting_verification_pass_2:P13(F01,F02,F03)",
         "external_qualification_blocked:P13-S04(F04)"
       ],
-      "notes": "Fix Pass 1 completed at c0e97ef (CI push #51913903783 and PR #51913909444 success): resolved all three local defects F01 (#37, P13-S01 re-closed completed), F02 (#38, P13-S02 re-closed completed), and F03 (#40, P13-S04 local scripts/runbook fixed). P13-S03 (#39) remains closed; P13-S04 (#40) remains OPEN for operator-owned external qualification (F04); P13-S05 (#41) and phase-fix-P13.md remain open for independent ndx-verify-phase P13 Pass 2."
+      "notes": "Independent ndx-verify-phase P13 Pass 2 at 75504e5 (Fix Pass 1 commit c0e97ef; CI push #51913903783 / PR #51913909444 and push #51914650314 / PR #51914654613 success): verified F01 (#37, P13-S01), F02 (#38, P13-S02), and F03 (#40, P13-S04 local scripts/runbook) fixed with isolated known-bad controls and zero races/regressions (local_code_defects: 0). P13-S03 (#39) remains closed; P13-S04 (#40), P13-S05 (#41), and phase-fix-P13.md remain OPEN and P13 remains complete: false solely for operator-owned external qualification (F04, external_blockers: 1)."
     }
   },
   "flags": {
