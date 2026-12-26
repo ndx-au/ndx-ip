@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# PROVIDE: ndx_relay
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="ndx_relay"
+rcvar="ndx_relay_enable"
+
+load_rc_config "$name"
+
+: "${ndx_relay_enable:=NO}"
+: "${ndx_relay_user:=_ndx_relay}"
+: "${ndx_relay_listen:=:8443}"
+: "${ndx_relay_tls_cert:=/usr/local/etc/ndx-relay/relay.pem}"
+: "${ndx_relay_tls_key:=/usr/local/etc/ndx-relay/relay.key}"
+: "${ndx_relay_pin:=}"
+: "${ndx_relay_network:=}"
+: "${ndx_relay_trust:=/usr/local/etc/ndx-relay/trust.json}"
+: "${ndx_relay_flags:=--log-format json --log-level info}"
+
+pidfile="/var/run/${name}.pid"
+child_pidfile="/var/run/${name}.child.pid"
+procname="/usr/local/bin/ndx-relay"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -p ${child_pidfile} -r -f -u ${ndx_relay_user} ${procname} serve --listen ${ndx_relay_listen} --tls-cert ${ndx_relay_tls_cert} --tls-key ${ndx_relay_tls_key} --pin ${ndx_relay_pin} --network ${ndx_relay_network} --trust ${ndx_relay_trust} ${ndx_relay_flags}"
+
+extra_commands="reload"
+reload_cmd="ndx_relay_reload"
+
+ndx_relay_reload()
+{
+	if [ -f "${child_pidfile}" ]; then
+		kill -HUP "$(cat "${child_pidfile}")"
+	else
+		return 1
+	fi
+}
+
+run_rc_command "$1"

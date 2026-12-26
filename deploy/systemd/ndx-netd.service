@@ -1,0 +1,46 @@
+[Unit]
+Description=ndx-ip Out-of-Process Identity and Transport Broker (ndx-netd)
+Documentation=https://github.com/ndx-au/ndx-ip
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ndx-netd
+Group=ndx-netd
+StateDirectory=ndx-netd
+StateDirectoryMode=0700
+RuntimeDirectory=ndx-netd
+RuntimeDirectoryMode=0750
+UMask=0077
+EnvironmentFile=-/etc/ndx-netd/netd.env
+ExecStart=/usr/local/bin/ndx-netd serve \
+  --state /var/lib/ndx-netd/state.json \
+  --socket /run/ndx-netd/broker.sock \
+  --uid ${NDX_NETD_CLIENT_UID} \
+  --log-format json \
+  --log-level info
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

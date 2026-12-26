@@ -1,0 +1,13 @@
+#!/bin/ksh
+# SPDX-License-Identifier: Apache-2.0
+
+daemon="/usr/local/bin/ndx-relay"
+daemon_flags="serve --listen :8443 --tls-cert /etc/ndx-relay/relay.pem --tls-key /etc/ndx-relay/relay.key --pin REPLACE_SERVER_SPKI_HEX --network REPLACE_NETWORK_ID_HEX --trust /etc/ndx-relay/trust.json --log-format json --log-level info"
+daemon_user="_ndx_relay"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=YES
+
+rc_cmd $1

@@ -1,0 +1,48 @@
+[Unit]
+Description=ndx-ip Mode 1/2 Directory and Local DNS Daemon (ndx-ipd)
+Documentation=https://github.com/ndx-au/ndx-ip
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ndx-ipd
+Group=ndx-ipd
+StateDirectory=ndx-ipd
+StateDirectoryMode=0700
+ConfigurationDirectory=ndx-ipd
+ConfigurationDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/ndx-ipd serve \
+  --mode 1 \
+  --data-dir /var/lib/ndx-ipd \
+  --listen [::1]:9443 \
+  --tls-cert /etc/ndx-ipd/server.pem \
+  --tls-key /etc/ndx-ipd/server.key \
+  --bootstrap /etc/ndx-ipd/bootstrap.json \
+  --log-format json \
+  --log-level info
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

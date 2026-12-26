@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run version string (never publishes a GitHub Release)'
+        required: true
+        default: 'v0.0.0-dryrun'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: '0'
+      GOFLAGS: '-p=2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Determine version and SOURCE_DATE_EPOCH
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "epoch=${EPOCH}" >> "$GITHUB_OUTPUT"
+      - name: Run two independent reproducible builds and verify
+        shell: bash
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.epoch }}
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out1="$(mktemp -d)"
+          out2="$(mktemp -d)"
+          tools/release.sh --version "$REL_VERSION" --out-dir "$out1" --verify
+          tools/release.sh --version "$REL_VERSION" --out-dir "$out2" --verify
+          diff -u "${out1}/SHA256SUMS" "${out2}/SHA256SUMS"
+          mkdir -p "${RUNNER_TEMP}/release-dist"
+          cp "${out1}"/ndx-ip_*.tar.gz "${out1}/SHA256SUMS" "${RUNNER_TEMP}/release-dist/"
+          rm -rf "$out1" "$out2"
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ndx-ip-release-${{ steps.meta.outputs.version }}
+          path: ${{ runner.temp }}/release-dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ndx-ip-release-${{ github.ref_name }}
+          path: ${{ runner.temp }}/release-dist
+      - name: Verify checksums before publishing
+        working-directory: ${{ runner.temp }}/release-dist
+        run: sha256sum -c SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/release-dist
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --generate-notes \
+            --title "ndx-ip ${GITHUB_REF_NAME}" \
+            ndx-ip_*.tar.gz SHA256SUMS
