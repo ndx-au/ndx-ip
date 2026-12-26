@@ -75,13 +75,45 @@ fi
 REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
 SDK_PY="${REPO_ROOT}/sdk/python"
 
+shell_quote_args() {
+	_sqa_first=1
+	for _sqa_arg in "$@"; do
+		if [ "$_sqa_first" -eq 0 ]; then
+			printf ' '
+		fi
+		_sqa_first=0
+		_sqa_rest="$_sqa_arg"
+		printf "'"
+		while :; do
+			case "$_sqa_rest" in
+				*"'"*)
+					printf '%s' "${_sqa_rest%%"'"*}"
+					printf '%s' "'\\''"
+					_sqa_rest="${_sqa_rest#*"'"}"
+					;;
+				*)
+					printf '%s' "$_sqa_rest"
+					break
+					;;
+			esac
+		done
+		printf "'"
+	done
+}
+
 run_as() {
 	target_user="$1"
 	shift
 	if command -v sudo >/dev/null 2>&1; then
 		sudo -u "$target_user" -- "$@"
+	elif command -v doas >/dev/null 2>&1; then
+		doas -u "$target_user" -- "$@"
+	elif command -v su >/dev/null 2>&1; then
+		quoted_cmd="$(shell_quote_args "$@")"
+		su "$target_user" -c "exec $quoted_cmd"
 	else
-		su -s /bin/sh "$target_user" -c "$*"
+		echo "error: sudo, doas, or su is required to execute commands as $target_user" >&2
+		return 1
 	fi
 }
 

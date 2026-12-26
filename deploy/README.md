@@ -16,8 +16,8 @@ bootstrap material before opening databases or sockets:
 | `relay.key` | `ndx-relay` (`_ndx_relay`) | `0600` | Private TLS key |
 | `/var/lib/ndx-netd` (or `/var/db/ndx-netd`) | `ndx-netd` (`_ndx_netd`) | `0700` | Private state directory; `pin.json` is written beside `state.json` at `0600` |
 | `state.json`, `pin.json` | `ndx-netd` (`_ndx_netd`) | `0600` | Keep immutable `state.json` (`WG`, `TLS`, `RelaySeed`) private |
-| `/run/ndx-netd` (or `/var/run/ndx-netd`) | `ndx-netd:<client-group>` | `0750` | Traversable by the authorized client account only |
-| `broker.sock` | `ndx-netd` | `0666` inside `0750` dir | `ndx-netd` authenticates every connecting peer via kernel peer credentials against `--uid` |
+| `/run/ndx-netd` (or `/var/run/ndx-netd`) | `ndx-netd:<client-group>` | `0750` | Owned by `ndx-netd` (never group/world-writable); traversable by the authorized client group only |
+| `broker.sock` | `<client-uid>` (`--uid`) | `0600` | Created by `broker.ListenUnix` (`chmod 0600` + `os.Chown` to `--uid` when `--uid != euid`) and authenticated via kernel peer credentials |
 
 ## Separate-UID Broker Isolation (`ndx-netd`)
 
@@ -25,9 +25,11 @@ Run `ndx-netd` under a dedicated service account (for example `ndx-netd` or `_nd
 and pass the workload account's numeric UID via `--uid`:
 
 1. Keep `/var/lib/ndx-netd` (`0700`) and `state.json` (`0600`) owned exclusively by `ndx-netd`.
-2. Grant the client workload account traverse access only to the socket parent directory (`/run/ndx-netd`, mode `0750`, group matching the client workload).
-3. Set `NDX_NETD_CLIENT_UID` (or `ndx_netd_uid` / `daemon_flags`) to the client account's numeric UID.
-4. Any other local UID connecting to `broker.sock` is rejected by kernel peer-credential verification (`SO_PEERCRED` / `LOCAL_PEERCRED` / `getpeereid`).
+2. Grant the client workload account traverse access only to the socket parent directory (`/run/ndx-netd`, mode `0750`, owned by `ndx-netd:<client-group>`). `broker.ListenUnix` verifies the directory is owned by `ndx-netd` and not group/world-writable (`mode & 0022 == 0`).
+3. Set `NDX_NETD_CLIENT_UID` (or `ndx_netd_uid` / `daemon_flags`) to the client account's numeric UID. When `--uid` differs from `ndx-netd`'s effective UID, `broker.ListenUnix` (`broker/socket.go`) sets `broker.sock` to mode `0600` and calls `os.Chown` to assign socket ownership to `--uid`:
+   - **Linux (`systemd`):** `deploy/systemd/ndx-netd.service` grants only `CapabilityBoundingSet=CAP_CHOWN` and `AmbientCapabilities=CAP_CHOWN` (while `ndx-ipd.service` and `ndx-relay.service` keep empty capability sets) so unprivileged `User=ndx-netd` can `chown` `broker.sock` to `NDX_NETD_CLIENT_UID`.
+   - **OpenBSD / FreeBSD (`rc.d`):** POSIX/BSD kernels forbid unprivileged users from calling `chown` to another UID. The `deploy/openbsd/rc.d/ndx_netd` and `deploy/freebsd/rc.d/ndx_netd` templates default to unprivileged `_ndx_netd` (matching `--uid` for same-UID or jail/VM isolation); if running separate-UID local sockets on BSD, provision the privilege required for `os.Chown` on `broker.sock`.
+4. Any other local UID attempting to connect to `broker.sock` is blocked both by `0600` client-UID socket ownership and by kernel peer-credential verification (`SO_PEERCRED` / `LOCAL_PEERCRED` / `getpeereid`).
 
 ## Linux (`systemd`)
 

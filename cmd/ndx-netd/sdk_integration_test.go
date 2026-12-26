@@ -97,11 +97,17 @@ func TestBrokerSDKIntegration(t *testing.T) {
 	t.Cleanup(func() { _ = jobsSrv.Close(); _ = jobsListener.Close() })
 
 	// Start real reader ndx-netd broker on a Unix domain socket via broker.ListenUnix.
+	// Use a short socket parent directory so broker.ListenUnix's staging path stays well
+	// under macOS's 103-byte and Linux's 107-byte sockaddr_un.sun_path limits.
 	dir := t.TempDir()
 	check(t, os.Chmod(dir, 0700))
+	sockDir, err := os.MkdirTemp("", "n")
+	check(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	check(t, os.Chmod(sockDir, 0700))
 	statePath := filepath.Join(dir, "state.json")
 	bundlePath := filepath.Join(dir, "bundle.ndx")
-	sockPath := filepath.Join(dir, "broker.sock")
+	sockPath := filepath.Join(sockDir, "s.sock")
 	check(t, save(statePath, state{
 		DeviceID: readerID.String(),
 		WG:       n.Nodes[0].WG,

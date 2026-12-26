@@ -16,9 +16,10 @@ Usage: tools/qualification/drill3_native_bsd_macos.sh [options]
 
 Must be executed natively on OpenBSD, FreeBSD, or macOS (Darwin).
 Runs:
-  1. CGO_ENABLED=0 go test -count=1 ./...
-  2. CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker
-  3. CGO_ENABLED=0 go test -v -count=1 ./internal/peercred
+  1. CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker
+     (exercises internal/peercred platform peer-credential checks;
+      internal/peercred has no standalone *_test.go files)
+  2. CGO_ENABLED=0 go test -count=1 ./...
 
 Options:
   -h, --help    Show this help message and exit
@@ -59,8 +60,9 @@ if git rev-parse HEAD >/dev/null 2>&1; then
 	echo "Commit: $(git rev-parse HEAD)"
 fi
 
-echo "--- Step 1: Platform Unix peer-credential tests ---"
-CGO_ENABLED=0 go test -v -count=1 ./internal/peercred
+echo "--- Step 1: Platform Unix peer-credential tests (via ./broker TestSocket) ---"
+# internal/peercred has no standalone *_test.go files; its platform peer-credential
+# checks are exercised directly through broker/broker_test.go TestSocket.
 CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker
 
 echo "--- Step 2: Full repository CGO_ENABLED=0 test suite ---"

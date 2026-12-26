@@ -15,6 +15,51 @@ RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 DEPLOY_DIR = REPO_ROOT / "deploy"
 
 
+def validate_systemd_unit(name: str, text: str) -> None:
+    """Validate required hardening and exact capability directives on a systemd unit."""
+    lines = [line.strip() for line in text.splitlines()]
+    required_substrings = [
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "UMask=0077",
+        "RestrictAddressFamilies=",
+        "StateDirectory=",
+        "--log-format json",
+    ]
+    for directive in required_substrings:
+        if directive not in text:
+            raise AssertionError(f"{name} missing {directive}")
+
+    cap_bounds = [line for line in lines if line.startswith("CapabilityBoundingSet=")]
+    cap_ambient = [line for line in lines if line.startswith("AmbientCapabilities=")]
+    if name == "ndx-netd.service":
+        if cap_bounds != ["CapabilityBoundingSet=CAP_CHOWN"]:
+            raise AssertionError(
+                f"{name} must set exact CapabilityBoundingSet=CAP_CHOWN for separate-UID socket chown, got {cap_bounds}"
+            )
+        if cap_ambient != ["AmbientCapabilities=CAP_CHOWN"]:
+            raise AssertionError(
+                f"{name} must set exact AmbientCapabilities=CAP_CHOWN for separate-UID socket chown, got {cap_ambient}"
+            )
+        if "RuntimeDirectory=ndx-netd" not in lines:
+            raise AssertionError(f"{name} missing RuntimeDirectory=ndx-netd")
+    else:
+        if cap_bounds != ["CapabilityBoundingSet="]:
+            raise AssertionError(
+                f"{name} must keep empty CapabilityBoundingSet=, got {cap_bounds}"
+            )
+        if cap_ambient != ["AmbientCapabilities="]:
+            raise AssertionError(
+                f"{name} must keep empty AmbientCapabilities=, got {cap_ambient}"
+            )
+
+    if name == "ndx-relay.service" and "ExecReload=/bin/kill -HUP $MAINPID" not in lines:
+        raise AssertionError(f"{name} missing ExecReload=/bin/kill -HUP $MAINPID")
+
+
 class ReleaseBuilderAndDeployTests(unittest.TestCase):
     def test_shell_syntax(self):
         scripts = [
@@ -38,26 +83,44 @@ class ReleaseBuilderAndDeployTests(unittest.TestCase):
             [u.name for u in units],
             ["ndx-ipd.service", "ndx-netd.service", "ndx-relay.service"],
         )
-        required = [
-            "NoNewPrivileges=yes",
-            "ProtectSystem=strict",
-            "ProtectHome=yes",
-            "PrivateTmp=yes",
-            "PrivateDevices=yes",
-            "CapabilityBoundingSet=",
-            "UMask=0077",
-            "RestrictAddressFamilies=",
-            "StateDirectory=",
-            "--log-format json",
-        ]
         for unit in units:
-            text = unit.read_text(encoding="utf-8")
-            for directive in required:
-                self.assertIn(directive, text, f"{unit.name} missing {directive}")
-            if unit.name == "ndx-relay.service":
-                self.assertIn("ExecReload=/bin/kill -HUP $MAINPID", text)
-            if unit.name == "ndx-netd.service":
-                self.assertIn("RuntimeDirectory=ndx-netd", text)
+            validate_systemd_unit(unit.name, unit.read_text(encoding="utf-8"))
+
+        readme = (DEPLOY_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertIn("CAP_CHOWN", readme)
+        self.assertIn("os.Chown", readme)
+        self.assertIn("0600", readme)
+        self.assertNotIn("0666", readme, "deploy/README.md must not claim 0666 broker.sock")
+
+    def test_systemd_capability_known_bad_controls(self):
+        netd_text = (DEPLOY_DIR / "systemd" / "ndx-netd.service").read_text(encoding="utf-8")
+        ipd_text = (DEPLOY_DIR / "systemd" / "ndx-ipd.service").read_text(encoding="utf-8")
+        relay_text = (DEPLOY_DIR / "systemd" / "ndx-relay.service").read_text(encoding="utf-8")
+
+        # Known-bad control 1: dropping CAP_CHOWN on ndx-netd.service breaks separate-UID os.Chown.
+        bad_netd_empty = netd_text.replace(
+            "CapabilityBoundingSet=CAP_CHOWN", "CapabilityBoundingSet="
+        ).replace("AmbientCapabilities=CAP_CHOWN", "AmbientCapabilities=")
+        with self.assertRaises(AssertionError):
+            validate_systemd_unit("ndx-netd.service", bad_netd_empty)
+
+        # Known-bad control 2: over-granting capabilities on ndx-netd.service must fail.
+        bad_netd_extra = netd_text.replace(
+            "CapabilityBoundingSet=CAP_CHOWN", "CapabilityBoundingSet=CAP_CHOWN CAP_NET_ADMIN"
+        )
+        with self.assertRaises(AssertionError):
+            validate_systemd_unit("ndx-netd.service", bad_netd_extra)
+
+        # Known-bad control 3: non-empty capabilities on ndx-ipd.service or ndx-relay.service must fail.
+        bad_ipd = ipd_text.replace("CapabilityBoundingSet=", "CapabilityBoundingSet=CAP_CHOWN")
+        with self.assertRaises(AssertionError):
+            validate_systemd_unit("ndx-ipd.service", bad_ipd)
+
+        bad_relay = relay_text.replace(
+            "AmbientCapabilities=", "AmbientCapabilities=CAP_NET_BIND_SERVICE"
+        )
+        with self.assertRaises(AssertionError):
+            validate_systemd_unit("ndx-relay.service", bad_relay)
 
     def test_bsd_rc_templates_structure(self):
         for name in ("ndx_ipd", "ndx_relay", "ndx_netd"):

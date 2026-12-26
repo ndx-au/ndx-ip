@@ -31,8 +31,10 @@ Never commit private hostnames, internal IP addresses, or credentials into quali
 
 1. Deploy a 3-node Mode 2 `ndx-ipd` cluster using `deploy/` templates (see [Directory HA and DNS tutorial](directory-ha-dns-tutorial.md)).
 2. Start `ndx-netd` as `UID A` (`ndx-netd`) with `--uid <UID_B>`, `--socket /run/ndx-netd/broker.sock`, `--metrics-listen 127.0.0.1:9100`, and `--log-format json`.
-3. Ensure `/var/lib/ndx-netd` (`0700`) and `state.json` (`0600`) are owned exclusively by `UID A`, and `/run/ndx-netd` (`0750`) grants group traversal to `UID B` only (or test `UID C` against a traversable parent directory to directly exercise kernel peer-credential rejection).
-4. Execute Drill 1:
+   - `broker.ListenUnix` (`broker/socket.go`) sets `broker.sock` to mode `0600` and calls `os.Chown` to assign socket ownership to `--uid <UID_B>` whenever `UID B != UID A`.
+   - On Linux (`systemd`), ensure `UID A` has `CAP_CHOWN` (`CapabilityBoundingSet=CAP_CHOWN` and `AmbientCapabilities=CAP_CHOWN`, as in `deploy/systemd/ndx-netd.service`). On BSD hosts, provision the privilege required for `os.Chown` when running separate-UID local sockets (see `deploy/README.md`).
+3. Ensure `/var/lib/ndx-netd` (`0700`) and `state.json` (`0600`) are owned exclusively by `UID A`, and `/run/ndx-netd` (`0750`, owned by `UID A:<client-group>`, never group/world-writable) grants group traversal to `UID B` only. `UID C` is rejected by `0600` `UID B`-owned `broker.sock` and by kernel peer-credential verification (`SO_PEERCRED` / `LOCAL_PEERCRED` / `getpeereid`).
+4. Execute Drill 1 (uses `sudo`, `doas`, or portable `su` to run probes as `UID B` and `UID C`):
 
 ```sh
 NDX_BROKER_SOCKET=/run/ndx-netd/broker.sock \
@@ -86,8 +88,7 @@ Confirm zero unexpected skips and record:
 
 - Sanitized `uname -sr` and `uname -m`
 - `go version` and tested commit SHA (`git rev-parse HEAD`)
-- Full pass output of `CGO_ENABLED=0 go test -v -count=1 ./internal/peercred`
-- Full pass output of `CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker`
+- Full pass output of `CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker` (which exercises `internal/peercred` platform peer-credential checks; `internal/peercred` has no standalone `*_test.go` files)
 - Full pass output of `CGO_ENABLED=0 go test -count=1 ./...`
 
 ## Evidence Recording Template
