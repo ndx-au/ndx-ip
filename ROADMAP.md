@@ -141,6 +141,16 @@ Ship production operational tooling, structured telemetry, reproducible tagged s
 - **Exit gates** — End-to-end `PQ_STRICT` integration test verifies PSK activation, periodic rotation without dropping healthy streams, static `CGO_ENABLED=0` cross-builds across all 7 targets, and fail-closed blocking when the PQ-PSK provider is unavailable.
 - **Known-bad control** — Disabling or poisoning the PQ-PSK provider under `PQ_STRICT` must block all application traffic rather than silently falling back to classical WireGuard.
 
+#### Workslice mappings
+
+| Slice ID | Issue | Outcome | Depends on |
+| --- | --- | --- | --- |
+| `P08-S01` | [#20](https://github.com/ndx-au/ndx-ip/issues/20) | Author `PQ_STRICT` architecture ADR (`0003`) and enforce PQ-PSK/no-`replace` boundaries | — |
+| `P08-S02` | [#21](https://github.com/ndx-au/ndx-ip/issues/21) | Add `ProfilePQStrict` (`Profile 2`) constants, downgrade-safe enrollment verification, and admission exposure | — |
+| `P08-S03` | [#22](https://github.com/ndx-au/ndx-ip/issues/22) | Implement fail-closed `PQ_STRICT` Engine/filter state machine, `PQPSKProvider` interface, and live `wireguard-go` PSK rotation | `P08-S01`, `P08-S02` |
+| `P08-S04` | [#23](https://github.com/ndx-au/ndx-ip/issues/23) | Add pure-Go `RosenpassFileProvider` adapter, end-to-end `PQ_STRICT` integration tests, and known-bad controls | `P08-S03` |
+| `P08-S05` | [#24](https://github.com/ndx-au/ndx-ip/issues/24) | Integrated `P08` phase-exit verification, 7-target cross-build gates, and known-bad controls | `P08-S01`, `P08-S02`, `P08-S03`, `P08-S04` |
+
 ### P09 — Online trust-pin enforcement, relay crash/lock fixes, and Raft `ReadStates` repair
 
 - **Milestone and entry conditions** — M5. P07 complete and [docs/overhaul-audit.md](docs/overhaul-audit.md) published. Sync local `main` with remote `origin/main` before opening workslice branches.
