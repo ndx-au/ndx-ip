@@ -283,3 +283,13 @@ func (t Trust) Check(r w.Record, network, server w.ID, now uint64) error {
 	_, err := t.compile(network, server).authenticate(r, now)
 	return err
 }
+
+// Validate verifies that t contains a valid, non-denied, currently active root
+// record matching t.Pin.
+func (t Trust) Validate(network, server w.ID, now uint64) error {
+	c := t.compile(network, server)
+	if !c.rootValid || now < c.rootStart || now >= c.rootEnd {
+		return w.Fail(w.DENIED, "invalid relay trust")
+	}
+	return nil
+}

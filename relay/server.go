@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"net"
 	"net/http"
 	"slices"
@@ -21,20 +23,39 @@ import (
 )
 
 type ServerConfig struct {
-	Network, Pin   w.ID
-	Trust          Trust
-	MaxConnections int
+	Network, Pin     w.ID
+	Trust            Trust
+	MaxConnections   int
+	DiagnosticsSPKIs []w.ID
+	DiagnosticsCAs   *x509.CertPool
+	CertNotAfter     func() int64
 }
+
+// ServerDiagnostics reports public-only operational state for ndx-relay.
+type ServerDiagnostics struct {
+	ActiveSessions    int    `json:"active_sessions"`
+	ActiveConnections int    `json:"active_connections"`
+	TrustRevision     uint64 `json:"trust_revision"`
+	Draining          bool   `json:"draining"`
+	CertNotAfterUnix  int64  `json:"cert_not_after_unix"`
+	LastReloadError   string `json:"last_reload_error"`
+	LastReloadUnix    int64  `json:"last_reload_unix"`
+}
+
 type Server struct {
-	trustMu     sync.Mutex
-	revision    uint64
-	mu          sync.Mutex
-	cfg         ServerConfig
-	trust       *compiledTrust
-	sessions    map[w.Nonce]*session
-	connections int
-	closed      bool
-	validCrypto atomic.Uint64
+	trustMu            sync.Mutex
+	revision           uint64
+	mu                 sync.Mutex
+	cfg                ServerConfig
+	trust              *compiledTrust
+	sessions           map[w.Nonce]*session
+	connections        int
+	closed             bool
+	draining           bool
+	staticCertNotAfter int64
+	lastReloadError    string
+	lastReloadUnix     int64
+	validCrypto        atomic.Uint64
 }
 type session struct {
 	checkedAt, revision  uint64
@@ -45,6 +66,8 @@ type session struct {
 	fields               w.RelayGrant
 	handle               w.Nonce
 	queue                chan w.RelayFrame
+	drain                chan w.RelayFrame
+	done                 chan struct{}
 	second               uint64
 	packets              uint32
 	draining             bool
@@ -57,6 +80,7 @@ func NewServer(c ServerConfig) (*Server, error) {
 	if c.MaxConnections <= 0 {
 		c.MaxConnections = 1024
 	}
+	c.DiagnosticsSPKIs = slices.Clone(c.DiagnosticsSPKIs)
 	compiled := c.Trust.compile(c.Network, c.Pin)
 	return &Server{cfg: c, trust: compiled, revision: 1, sessions: map[w.Nonce]*session{}}, nil
 }
@@ -67,12 +91,49 @@ func (s *Server) SetTrust(t Trust) {
 	s.trustMu.Lock()
 	defer s.trustMu.Unlock()
 	compiled := t.compile(s.cfg.Network, s.cfg.Pin)
+	s.applyCompiledTrust(t, compiled, unix(), false)
+}
+
+// ReloadTrust compiles and validates t outside s.mu. Invalid or unverifiable
+// snapshots (including unparseable, denied, pin-mismatched, or expired roots)
+// are rejected fail-closed while leaving the active trust and live sessions
+// completely untouched.
+func (s *Server) ReloadTrust(t Trust) error {
+	s.trustMu.Lock()
+	defer s.trustMu.Unlock()
+	compiled := t.compile(s.cfg.Network, s.cfg.Pin)
 	now := unix()
+	if !compiled.rootValid || now < compiled.rootStart || now >= compiled.rootEnd {
+		err := w.Fail(w.DENIED, "invalid relay trust")
+		s.RecordReloadError(err)
+		return err
+	}
+	s.applyCompiledTrust(t, compiled, now, true)
+	return nil
+}
+
+// RecordReloadError records a failed external trust reload attempt (such as a
+// malformed file on disk) in diagnostics without affecting active trust.
+func (s *Server) RecordReloadError(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastReloadError = err.Error()
+	s.lastReloadUnix = time.Now().Unix()
+	s.mu.Unlock()
+}
+
+func (s *Server) applyCompiledTrust(t Trust, compiled *compiledTrust, now uint64, recordReload bool) {
 	var drop []*websocket.Conn
 	s.mu.Lock()
 	s.cfg.Trust = t
 	s.trust = compiled
 	s.revision++
+	if recordReload {
+		s.lastReloadError = ""
+		s.lastReloadUnix = time.Now().Unix()
+	}
 	for h, p := range s.sessions {
 		var vg verifiedGrant
 		var err error
@@ -100,6 +161,29 @@ func (s *Server) SetTrust(t Trust) {
 	s.mu.Unlock()
 	for _, ws := range drop {
 		ws.CloseNow()
+	}
+}
+
+// Diagnostics returns public-only server status without exposing secrets or
+// datagram payloads.
+func (s *Server) Diagnostics() ServerDiagnostics {
+	var certNotAfter int64
+	if s.cfg.CertNotAfter != nil {
+		certNotAfter = s.cfg.CertNotAfter()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if certNotAfter == 0 {
+		certNotAfter = s.staticCertNotAfter
+	}
+	return ServerDiagnostics{
+		ActiveSessions:    len(s.sessions),
+		ActiveConnections: s.connections,
+		TrustRevision:     s.revision,
+		Draining:          s.draining,
+		CertNotAfterUnix:  certNotAfter,
+		LastReloadError:   s.lastReloadError,
+		LastReloadUnix:    s.lastReloadUnix,
 	}
 }
 func (s *Server) valid(p *session, now uint64) error {
@@ -137,38 +221,148 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// Drain stops forwarding immediately. Clients must acquire fresh grants and
-// scoped handle mappings when reconnecting.
+// Drain stops forwarding on currently connected sessions and enqueues type-6
+// DRAIN notices. Clients may reconnect with fresh grants after the backoff.
 func (s *Server) Drain(delay uint64) {
-	delay = max(1, min(60, delay))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, p := range s.sessions {
-		p.draining = true
+	s.drainSessions(delay, false)
+}
+
+// DrainAndWait marks the server as draining (rejecting new /v1/relay requests
+// with HTTP 503), enqueues type-6 DRAIN notices on every active session, and
+// waits until active session writers flush DRAIN and exit or ctx expires.
+func (s *Server) DrainAndWait(ctx context.Context, delay uint64) {
+	waiters := s.drainSessions(delay, true)
+	for _, done := range waiters {
 		select {
-		case p.queue <- control(6, uint64(1), delay):
-		default:
-			if p.ws != nil {
-				p.ws.CloseNow()
-			}
+		case <-done:
+		case <-ctx.Done():
+			return
 		}
 	}
 }
 
-// Serve accepts an injectable listener; callers own listener shutdown.
-func (s *Server) Serve(l net.Listener, cert tls.Certificate) error {
+func (s *Server) drainSessions(delay uint64, terminal bool) []chan struct{} {
+	delay = max(1, min(60, delay))
+	frame := control(6, uint64(1), delay)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if terminal {
+		s.draining = true
+	}
+	waiters := make([]chan struct{}, 0, len(s.sessions))
+	for _, p := range s.sessions {
+		p.draining = true
+		if p.done != nil {
+			waiters = append(waiters, p.done)
+		}
+		if p.drain != nil {
+			select {
+			case p.drain <- frame:
+			default:
+			}
+		} else {
+			select {
+			case p.queue <- frame:
+			default:
+				if p.ws != nil {
+					p.ws.CloseNow()
+				}
+			}
+		}
+	}
+	return waiters
+}
+
+func (s *Server) tlsConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
 	cfg := TLSConfig()
-	cfg.Certificates = []tls.Certificate{cert}
+	cfg.GetCertificate = getCert
+	if len(s.cfg.DiagnosticsSPKIs) > 0 {
+		cfg.ClientAuth = tls.RequestClientCert
+	}
+	return cfg
+}
+
+// Serve accepts an injectable listener with a static certificate; callers own
+// listener shutdown.
+func (s *Server) Serve(l net.Listener, cert tls.Certificate) error {
+	if cert.Leaf == nil && len(cert.Certificate) > 0 {
+		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+			cert.Leaf = leaf
+		}
+	}
+	if cert.Leaf != nil {
+		s.mu.Lock()
+		s.staticCertNotAfter = cert.Leaf.NotAfter.Unix()
+		s.mu.Unlock()
+	}
+	c := cert
+	return s.ServeTLS(l, func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &c, nil })
+}
+
+// ServeTLS serves mandatory hybrid TLS 1.3 with dynamic certificate retrieval
+// (for example via internal/tlsreload) so live cert rotation takes effect on
+// subsequent handshakes without dropping active tunnels.
+func (s *Server) ServeTLS(l net.Listener, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) error {
+	if getCert == nil {
+		return denied
+	}
+	cfg := s.tlsConfig(getCert)
 	srv := &http.Server{Handler: s, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second}
 	return srv.Serve(tls.NewListener(l, cfg))
 }
+
+func (s *Server) serveDiagnostics(rw http.ResponseWriter, r *http.Request) {
+	if r.TLS == nil || hybrid(*r.TLS) != nil || len(s.cfg.DiagnosticsSPKIs) == 0 || len(r.TLS.PeerCertificates) == 0 {
+		http.Error(rw, "denied", http.StatusForbidden)
+		return
+	}
+	leaf := r.TLS.PeerCertificates[0]
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		http.Error(rw, "denied", http.StatusForbidden)
+		return
+	}
+	if s.cfg.DiagnosticsCAs != nil {
+		var inters *x509.CertPool
+		if len(r.TLS.PeerCertificates) > 1 {
+			inters = x509.NewCertPool()
+			for _, ic := range r.TLS.PeerCertificates[1:] {
+				inters.AddCert(ic)
+			}
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			Roots:         s.cfg.DiagnosticsCAs,
+			Intermediates: inters,
+			CurrentTime:   now,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}); err != nil {
+			http.Error(rw, "denied", http.StatusForbidden)
+			return
+		}
+	}
+	if !slices.Contains(s.cfg.DiagnosticsSPKIs, SPKI(*r.TLS)) {
+		http.Error(rw, "denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(s.Diagnostics())
+}
+
 func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/diagnostics" || r.URL.Path == "/v1/diagnostics" {
+		s.serveDiagnostics(rw, r)
+		return
+	}
 	if r.URL.Path != "/v1/relay" || r.TLS == nil || hybrid(*r.TLS) != nil || strings.TrimSpace(r.Header.Get("Sec-WebSocket-Protocol")) != Subprotocol {
 		http.Error(rw, "denied", http.StatusForbidden)
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.connections >= s.cfg.MaxConnections {
+	if s.closed || s.draining || s.connections >= s.cfg.MaxConnections {
 		s.mu.Unlock()
 		http.Error(rw, "unavailable", 503)
 		return
@@ -217,10 +411,17 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	p := &session{ws: c, grant: raw[0], fields: g, queue: make(chan w.RelayFrame, 64)}
+	p := &session{
+		ws:     c,
+		grant:  raw[0],
+		fields: g,
+		queue:  make(chan w.RelayFrame, 64),
+		drain:  make(chan w.RelayFrame, 1),
+		done:   make(chan struct{}),
+	}
 	for {
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || s.draining {
 			s.mu.Unlock()
 			e = denied
 			break
@@ -236,7 +437,7 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || s.draining {
 			s.mu.Unlock()
 			e = denied
 			break
@@ -273,22 +474,26 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
+	writerStarted := false
 	defer func() {
 		s.mu.Lock()
 		if s.sessions[p.handle] == p {
 			delete(s.sessions, p.handle)
 		}
 		s.mu.Unlock()
+		if !writerStarted {
+			close(p.done)
+		}
 	}()
 	ctx, cancel = context.WithDeadline(r.Context(), time.Unix(int64(raw[0].Body.End), 0))
 	defer cancel()
 	if write(ctx, c, control(3, p.handle, raw[0].Body.End, uint64(2048), uint64(4096))) != nil {
 		return
 	}
-	done := make(chan struct{})
-	defer func() { cancel(); c.CloseNow(); <-done }()
+	writerStarted = true
+	defer func() { cancel(); c.CloseNow(); <-p.done }()
 	go func() {
-		defer close(done)
+		defer close(p.done)
 		defer c.CloseNow()
 		tick := time.NewTicker(15 * time.Second)
 		defer tick.Stop()
@@ -296,9 +501,24 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		defer validity.Stop()
 		for {
 			select {
+			case df := <-p.drain:
+				_ = write(ctx, c, df)
+				return
+			default:
+			}
+			select {
 			case <-ctx.Done():
 				return
+			case df := <-p.drain:
+				_ = write(ctx, c, df)
+				return
 			case f := <-p.queue:
+				select {
+				case df := <-p.drain:
+					_ = write(ctx, c, df)
+					return
+				default:
+				}
 				s.mu.Lock()
 				valid := f.Type == 6
 				if f.Type == 4 {

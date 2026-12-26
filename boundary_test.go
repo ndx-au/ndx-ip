@@ -53,6 +53,12 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 			}
 		}
 		for _, target := range imports {
+			if within(source, modulePath+"/internal/tlsreload") {
+				if !standard[target] {
+					violations = append(violations, fmt.Sprintf("%s -> %s: internal/tlsreload must use Go standard library only", source, target))
+				}
+				continue
+			}
 			if !within(target, modulePath) {
 				if (within(source, modulePath+"/directory") || source == modulePath+"/cmd/ndx-ipd") &&
 					(within(target, "go.etcd.io/raft/v3") || target == "go.etcd.io/bbolt" || target == "github.com/miekg/dns" || target == "google.golang.org/protobuf/proto") {
@@ -80,6 +86,8 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 				forbidden = []string{"overlay/transport", "relay", "directory", "cmd", "ingress"}
 			case within(source, modulePath+"/overlay"):
 				forbidden = []string{"relay", "directory", "cmd", "ingress"}
+			case within(source, modulePath+"/relay") || within(source, modulePath+"/cmd/ndx-relay"):
+				forbidden = []string{"directory"}
 			}
 			for _, subtree := range forbidden {
 				if within(target, modulePath+"/"+subtree) {
@@ -279,6 +287,20 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 				if violations := validateBoundaries(graph, nil); len(violations) != 1 {
 					t.Fatalf("forbidden transport import %s -> %s must be rejected, got %v", source, target, violations)
 				}
+			}
+		}
+	})
+	t.Run("relay-directory-and-tlsreload-stdlib", func(t *testing.T) {
+		for _, source := range []string{"relay", "cmd/ndx-relay"} {
+			graph := importGraph{modulePath + "/" + source: {modulePath + "/directory/consensus"}}
+			if violations := validateBoundaries(graph, nil); len(violations) != 1 {
+				t.Fatalf("forbidden directory import %s -> directory/consensus must be rejected, got %v", source, violations)
+			}
+		}
+		for _, target := range []string{modulePath + "/directory/consensus", modulePath + "/core/wire", "example.com/thirdparty"} {
+			graph := importGraph{modulePath + "/internal/tlsreload": {target}}
+			if violations := validateBoundaries(graph, map[string]bool{"crypto/tls": true}); len(violations) != 1 {
+				t.Fatalf("non-stdlib import internal/tlsreload -> %s must be rejected, got %v", target, violations)
 			}
 		}
 	})
