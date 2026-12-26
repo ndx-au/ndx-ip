@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -35,6 +36,7 @@ import (
 	"github.com/ndx-au/ndx-ip/directory/state"
 	"github.com/ndx-au/ndx-ip/enrollment"
 	"github.com/ndx-au/ndx-ip/overlay/transport"
+	bolt "go.etcd.io/bbolt"
 )
 
 type pipes struct {
@@ -1428,16 +1430,33 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 		return l != 0 && running[2].node.Leader() == l && running[3].node.Leader() == l
 	})
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	opCtx := func(d time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(t.Context(), d)
+	}
+	currentLeader := func(ids ...uint64) uint64 {
+		var leader uint64
+		eventually(t, func() bool {
+			l := running[ids[0]].node.Leader()
+			if l == 0 || !slices.Contains(ids, l) {
+				return false
+			}
+			for _, id := range ids[1:] {
+				if running[id].node.Leader() != l {
+					return false
+				}
+			}
+			leader = l
+			return true
+		})
+		return leader
+	}
 
 	// Commit 30 generations so Raft WAL compacts past index 1 on all 3 voters.
+	commitCtx, cancelCommit := opCtx(45 * time.Second)
+	defer cancelCommit()
 	for range 30 {
-		l := running[1].node.Leader()
-		if l == 0 {
-			l = 1
-		}
-		check(t, running[l].node.Submit(ctx, f.mutation(t)))
+		l := currentLeader(initIDs...)
+		check(t, running[l].node.Submit(commitCtx, f.mutation(t)))
 	}
 	eventually(t, func() bool {
 		for _, id := range initIDs {
@@ -1454,11 +1473,7 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 
 	// Pick a non-leader voter (or stop voter 3 and wait for leader among {1,2}).
 	stopVoter(3)
-	eventually(t, func() bool {
-		l := running[1].node.Leader()
-		return (l == 1 || l == 2) && running[2].node.Leader() == l
-	})
-	leaderID := running[1].node.Leader()
+	leaderID := currentLeader(1, 2)
 
 	// 2. Take a hot Store.Backup from healthy leader, verify with Store.VerifyArchive(), and seed voter 4.
 	v4Dir := filepath.Join(dir, "voter-4")
@@ -1475,19 +1490,60 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 	}
 	check(t, verifyStore.Close())
 
-	// Known-bad control: corrupted backup copy must fail Open/VerifyArchive.
-	badBackup := filepath.Join(t.TempDir(), "corrupt.db")
-	check(t, running[leaderID].store.Backup(badBackup))
-	badBytes, err := os.ReadFile(badBackup)
+	// Known-bad controls: deterministically corrupting an interior checkpoint
+	// must pass Open (tip-only) and fail VerifyArchive; corrupting tip/mac must
+	// fail Open immediately. Avoid raw midpoint file flips, which can land in
+	// bbolt free pages or unused page slack.
+	badCheckpointBackup := filepath.Join(t.TempDir(), "corrupt-checkpoint.db")
+	check(t, running[leaderID].store.Backup(badCheckpointBackup))
+	bdb, err := bolt.Open(badCheckpointBackup, 0600, &bolt.Options{Timeout: time.Second})
 	check(t, err)
-	badBytes[len(badBytes)/2] ^= 0xff
-	check(t, os.WriteFile(badBackup, badBytes, 0600))
-	if bs, err := state.Open(badBackup, f.pin, f.key); err == nil {
-		errV := bs.VerifyArchive()
-		bs.Close()
-		if errV == nil {
-			t.Fatal("corrupted backup passed Open and VerifyArchive")
+	check(t, bdb.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("checkpoints"))
+		if b == nil {
+			return errors.New("missing checkpoints bucket")
 		}
+		key := binary.BigEndian.AppendUint64(nil, 15)
+		orig := b.Get(key)
+		if len(orig) == 0 {
+			return errors.New("missing checkpoint 15")
+		}
+		tampered := bytes.Clone(orig)
+		tampered[len(tampered)/2] ^= 0xff
+		return b.Put(key, tampered)
+	}))
+	check(t, bdb.Close())
+	bs, err := state.Open(badCheckpointBackup, f.pin, f.key)
+	if err != nil {
+		t.Fatalf("interior checkpoint corruption should pass tip-only Open, got %v", err)
+	}
+	errV := bs.VerifyArchive()
+	check(t, bs.Close())
+	if errV == nil {
+		t.Fatal("corrupted interior checkpoint backup passed VerifyArchive")
+	}
+
+	badTipBackup := filepath.Join(t.TempDir(), "corrupt-tip.db")
+	check(t, running[leaderID].store.Backup(badTipBackup))
+	bdb, err = bolt.Open(badTipBackup, 0600, &bolt.Options{Timeout: time.Second})
+	check(t, err)
+	check(t, bdb.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("tip"))
+		if b == nil {
+			return errors.New("missing tip bucket")
+		}
+		orig := b.Get([]byte("mac"))
+		if len(orig) == 0 {
+			return errors.New("missing tip mac")
+		}
+		tampered := bytes.Clone(orig)
+		tampered[0] ^= 0xff
+		return b.Put([]byte("mac"), tampered)
+	}))
+	check(t, bdb.Close())
+	if bs, err := state.Open(badTipBackup, f.pin, f.key); err == nil {
+		bs.Close()
+		t.Fatal("corrupted tip MAC backup passed Open")
 	}
 
 	// Start replacement voter 4 via StartJoin with seeded directory.db.
@@ -1559,12 +1615,16 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 	eventually(t, func() bool {
 		return slices.Equal(running[4].node.Voters(), []uint64{1, 2, 3, 4})
 	})
-	check(t, running[4].node.Barrier(ctx))
+	barrierCtx, cancelBarrier := opCtx(15 * time.Second)
+	defer cancelBarrier()
+	check(t, running[4].node.Barrier(barrierCtx))
 	if running[4].store.Generation() != 30 {
 		t.Fatalf("voter 4 generation %d != 30 after join", running[4].store.Generation())
 	}
 
 	// 4. Remove failed voter 3 via POST /v3/voters (4 -> 3).
+	leaderID = currentLeader(1, 2, 4)
+	adminClient = makeAPIClient(adminCert, running[leaderID].apiPipe)
 	resp, err = adminClient.Post("https://directory.example/v3/voters", "application/json", strings.NewReader(`{"action":"remove","id":3}`))
 	check(t, err)
 	resp.Body.Close()
@@ -1583,6 +1643,7 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 	})
 
 	// Known-bad control: removed voter 3 attempting to send /raft traffic is rejected with HTTP 403!
+	leaderID = currentLeader(activeIDs...)
 	voter3Client := &http.Client{
 		Transport: &http.Transport{
 			DialContext:       dialRaft,
@@ -1601,15 +1662,17 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 	if resp3.StatusCode != 403 {
 		t.Fatalf("removed voter 3 /raft request returned %d, want 403", resp3.StatusCode)
 	}
-	if err := running[leaderID].node.Receive(ctx, 3, []byte("x")); err == nil {
+	postRemoveCtx, cancelPostRemove := opCtx(15 * time.Second)
+	defer cancelPostRemove()
+	if err := running[leaderID].node.Receive(postRemoveCtx, 3, []byte("x")); err == nil {
 		t.Fatal("leader Node.Receive accepted message from removed voter 3")
 	}
 
 	// 5. Commit new generations on {1, 2, 4} and verify Barrier() on all 3 active voters.
-	check(t, running[leaderID].node.Submit(ctx, f.mutation(t)))
-	check(t, running[leaderID].node.Submit(ctx, f.mutation(t)))
+	check(t, running[currentLeader(activeIDs...)].node.Submit(postRemoveCtx, f.mutation(t)))
+	check(t, running[currentLeader(activeIDs...)].node.Submit(postRemoveCtx, f.mutation(t)))
 	for _, id := range activeIDs {
-		check(t, running[id].node.Barrier(ctx))
+		check(t, running[id].node.Barrier(postRemoveCtx))
 		if running[id].store.Generation() != 32 {
 			t.Fatalf("voter %d generation %d != 32 before restart", id, running[id].store.Generation())
 		}
@@ -1623,14 +1686,12 @@ func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 		// Start with initial peer IDs to verify persisted raft.db ConfState & peers take precedence!
 		startVoter(id, activeIDs, false, activeIDs)
 	}
-	eventually(t, func() bool {
-		l := running[1].node.Leader()
-		return l != 0 && running[2].node.Leader() == l && running[4].node.Leader() == l
-	})
-	leaderAfter := running[1].node.Leader()
-	check(t, running[leaderAfter].node.Submit(ctx, f.mutation(t)))
+	leaderAfter := currentLeader(activeIDs...)
+	postRestartCtx, cancelPostRestart := opCtx(15 * time.Second)
+	defer cancelPostRestart()
+	check(t, running[leaderAfter].node.Submit(postRestartCtx, f.mutation(t)))
 	for _, id := range activeIDs {
-		check(t, running[id].node.Barrier(ctx))
+		check(t, running[id].node.Barrier(postRestartCtx))
 		if running[id].store.Generation() != 33 || !slices.Equal(running[id].node.Voters(), activeIDs) {
 			t.Fatalf("voter %d post-restart state mismatch: gen=%d voters=%v", id, running[id].store.Generation(), running[id].node.Voters())
 		}
@@ -1675,16 +1736,29 @@ func TestMode2VoterReplacementUncompacted(t *testing.T) {
 	for _, id := range initVoters {
 		start(id, initVoters, false)
 	}
-	eventually(t, func() bool {
-		l := nodes[1].Leader()
-		return l != 0 && nodes[2].Leader() == l && nodes[3].Leader() == l
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	leaderFor := func(ids ...uint64) uint64 {
+		var leader uint64
+		eventually(t, func() bool {
+			l := nodes[ids[0]].Leader()
+			if l == 0 || !slices.Contains(ids, l) {
+				return false
+			}
+			for _, id := range ids[1:] {
+				if nodes[id].Leader() != l {
+					return false
+				}
+			}
+			leader = l
+			return true
+		})
+		return leader
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	// Commit 3 generations (WAL remains uncompacted, retaining index 1).
 	for range 3 {
-		check(t, nodes[nodes[1].Leader()].Submit(ctx, f.mutation(t)))
+		check(t, nodes[leaderFor(initVoters...)].Submit(ctx, f.mutation(t)))
 	}
 	for _, id := range initVoters {
 		check(t, nodes[id].Barrier(ctx))
@@ -1692,27 +1766,23 @@ func TestMode2VoterReplacementUncompacted(t *testing.T) {
 
 	// Start voter 4 from an EMPTY directory.db and add it via AddVoter -> catches up via pure log replay!
 	start(4, initVoters, true)
-	check(t, nodes[nodes[1].Leader()].AddVoter(ctx, consensus.Voter{ID: 4}))
+	check(t, nodes[leaderFor(initVoters...)].AddVoter(ctx, consensus.Voter{ID: 4}))
 	eventually(t, func() bool {
 		return stores[4].Generation() == 3 && slices.Equal(nodes[4].Voters(), []uint64{1, 2, 3, 4})
 	})
 	check(t, nodes[4].Barrier(ctx))
 
 	// Remove voter 3 (4 -> 3) and commit generation 4 on {1, 2, 4}.
-	leader := nodes[1].Leader()
+	leader := leaderFor(1, 2, 3, 4)
 	if leader == 3 {
 		stop(3)
-		eventually(t, func() bool {
-			l := nodes[1].Leader()
-			return (l == 1 || l == 2 || l == 4) && nodes[2].Leader() == l && nodes[4].Leader() == l
-		})
-		leader = nodes[1].Leader()
+		leader = leaderFor(1, 2, 4)
 	}
 	check(t, nodes[leader].RemoveVoter(ctx, 3))
 	if _, alive := nodes[3]; alive {
 		stop(3)
 	}
-	check(t, nodes[leader].Submit(ctx, f.mutation(t)))
+	check(t, nodes[leaderFor(1, 2, 4)].Submit(ctx, f.mutation(t)))
 	for _, id := range []uint64{1, 2, 4} {
 		check(t, nodes[id].Barrier(ctx))
 		if stores[id].Generation() != 4 || !slices.Equal(nodes[id].Voters(), []uint64{1, 2, 4}) {
