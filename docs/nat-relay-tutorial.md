@@ -46,13 +46,23 @@ The relay stores routing handles in memory only and writes zero packets to disk.
   --tls-key /etc/ndx-relay/relay-key.pem \
   --pin <64-HEX-CHAR-SPKI-SHA256> \
   --network <64-HEX-CHAR-NETWORK-ID> \
-  --trust /etc/ndx-relay/trust.json
+  --trust /etc/ndx-relay/trust.json \
+  --diagnostics-spki <64-HEX-CHAR-ADMIN-SPKI-SHA256> \
+  --log-format json \
+  --log-level info
 ```
 
 <!-- ndx-ste-mode: description -->
 
 `trust.json` holds public `relay.Trust` records only: the pinned authority root, operator keys, certificates, kind-39 leases, device genesis records, ordered key rotations, node records, and denied IDs.
 Never place private device keys in `trust.json`.
+`ndx-relay` compiles `trust.json` into an immutable verified snapshot outside the forwarding lock so per-session admission checks do not block packet forwarding.
+
+Optional flags:
+
+- `--max-connections N`: caps simultaneous WebSocket connections (default `1024`).
+- `--diagnostics-spki HEX` (repeatable or comma-separated) and `--diagnostics-ca FILE`: enable mutual hybrid-TLS authenticated `GET /diagnostics` (JSON) and `GET /metrics` (Prometheus `0.0.4`). Both endpoints fail closed (`403`) when no allowlisted SPKI is configured.
+- `--log-format <text|json>` and `--log-level <debug|info|warn|error>`: configure structured `log/slog` output.
 
 When a device rotates its identity key, include the ordered `Rotations` slice (`Record`, `Incarnation`, and `Binding`) inside its `relay.Enrollment` entry.
 `Trust.Check` verifies the full rotation chain, binds the `IPNodeRecord` incarnation to the latest rotation, and rejects superseded pre-rotation keys.
@@ -134,14 +144,18 @@ func openRelayedEngine(
 }
 ```
 
-## Step 3: Refresh handles and drain relays safely
+## Step 3: Hot reload, dynamic peers, and graceful drain
 
 When a peer reconnects to `ndx-relay`, the server assigns a fresh opaque session handle.
-Call `hb.UpdateHandle(syntheticPeer, newHandle)` only with handles authenticated through your scoped directory view.
+Call `hb.UpsertPeer(path)`, `hb.RemovePeer(addr)`, or `hb.UpdateHandle(syntheticPeer, newHandle)` only with endpoints and handles authenticated through your scoped directory view.
 Never infer relay handles from unauthenticated packets.
 
-During planned maintenance on an embedded `relay.Server`, call `server.Drain(delaySeconds)` to send reconnect notices with a backoff interval.
-Call `server.SetTrust(newTrust)` to push renewals or remove revoked devices without restarting the relay process.
+`ndx-relay` supports zero-downtime day-2 operations without restarting the process:
+
+- **TLS certificate hot reload:** `ndx-relay` watches `--tls-cert` and `--tls-key` via `internal/tlsreload` and reloads renewed certificates atomically on new handshakes while preserving the pinned `--pin` SPKI (mismatched SPKI or unreadable files fail closed and retain the previous valid certificate).
+- **Live `SIGHUP` trust reload:** Atomically replace `--trust` (`mv trust.json.new trust.json`) and send `SIGHUP` to `ndx-relay`. `Server.SetTrust` compiles and swaps the new trust snapshot, immediately evicting newly revoked peers while keeping unaffected tunnels up. Invalid trust files fail closed, increment `ndx_relay_reload_errors_total`, and preserve the previous valid trust snapshot.
+- **Graceful `SIGTERM` / `SIGINT` drain:** On shutdown signal, `ndx-relay` logs `"relay draining"`, sets `ndx_relay_draining 1`, sends bounded `DRAIN` frames to active sessions, and flushes via `DrainAndWait` before closing sockets so clients reconnect cleanly.
+- **Authenticated observability:** Query `GET /diagnostics` or scrape `GET /metrics` over mutual hybrid TLS 1.3 using an allowlisted `--diagnostics-spki` client certificate to inspect `ndx_relay_active_sessions`, `ndx_relay_trust_revision`, `ndx_relay_draining`, `ndx_relay_forwarding_drops_total`, and `ndx_relay_reload_errors_total`.
 
 ## Failover behavior
 

@@ -193,7 +193,7 @@ writeResp, err := c.Call(ctx, broker.Call{
 **Non-Go HTTP-over-Unix protocol (`/broker/v1/`):**
 1. `GET http://broker/broker/v1/identity` -> read JSON `Summary` AND capture the `Ndx-Request-Id` response header.
 2. Within 30 seconds, issue ONE `POST http://broker/broker/v1/call` (or `/broker/v1/verify`) with header `Ndx-Request-Id: <nonce>` and `Content-Type: application/json`.
-3. Reuse of a nonce or missing header returns HTTP `403` (`REPLAY` or `DENIED`).
+3. Reuse of a nonce or missing header returns HTTP `403` (`REPLAY` or `DENIED`). Broker HTTP error statuses preserve the plain-text wire error code in the body: `403` (`DENIED`/`POLICY`/`REPLAY`/`REVOKED`/`TRUST`/`EQUIVOCATION`/`SCOPE`), `413` (`LIMIT`), `429` (concurrency `LIMIT`), `502` (upstream transport/timeout as `UNAVAILABLE`), and `503` (`STALE`/`UNAVAILABLE`).
 4. C1 rules: `action: "read"`, `method: ""|"GET"`, empty `body`/`operation_id`/`content_type`. C2 rules: `method: "POST"`, non-read lowercase `action` token, `operation_id` matching `^[A-Za-z0-9._:-]{1,128}$` (forwarded as `X-Ndx-Operation-Id`), `body` <= 256 KiB (base64 in JSON), `content_type: ""|"application/json"`, optional `path` (`/` + 1..8 safe segments, <= 256 B).
 5. `Response` JSON fields: `status` (int), `headers` (`map[string][]string`), `body` (base64 bytes). Max response body: `1 MiB`; max call timeout: `30s`; 3xx redirects are rejected.
 

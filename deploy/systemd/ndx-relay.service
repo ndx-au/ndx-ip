@@ -1,0 +1,51 @@
+[Unit]
+Description=ndx-ip Encrypted WSS Datagram Relay (ndx-relay)
+Documentation=https://github.com/ndx-au/ndx-ip
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ndx-relay
+Group=ndx-relay
+StateDirectory=ndx-relay
+StateDirectoryMode=0700
+ConfigurationDirectory=ndx-relay
+ConfigurationDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/ndx-relay/relay.env
+ExecStart=/usr/local/bin/ndx-relay serve \
+  --listen :8443 \
+  --tls-cert /etc/ndx-relay/relay.pem \
+  --tls-key /etc/ndx-relay/relay.key \
+  --pin ${NDX_RELAY_PIN} \
+  --network ${NDX_RELAY_NETWORK} \
+  --trust /etc/ndx-relay/trust.json \
+  --log-format json \
+  --log-level info
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

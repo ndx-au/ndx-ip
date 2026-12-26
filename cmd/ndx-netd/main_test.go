@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,6 +37,34 @@ import (
 	"github.com/ndx-au/ndx-ip/relay"
 )
 
+func save(path string, s state) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	f, err := os.CreateTemp(dir.Name(), ".state-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0600); err == nil {
+		if err = json.NewEncoder(f).Encode(s); err == nil {
+			err = f.Sync()
+		}
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
 // An occupied path stops startup after pin persistence even on hosts that
 // allow UDP. The next invocation must reject the previous signed generation.
 func TestRestartFloor(t *testing.T) {
@@ -47,6 +77,7 @@ func TestRestartFloor(t *testing.T) {
 	dir := t.TempDir()
 	check(os.Chmod(dir, 0700))
 	path := filepath.Join(dir, "state")
+	pinPath := pinFilePath(path)
 	bundle := filepath.Join(dir, "bundle")
 	socket := filepath.Join(dir, "occupied")
 	check(os.WriteFile(socket, nil, 0600))
@@ -58,7 +89,13 @@ func TestRestartFloor(t *testing.T) {
 	_, err = n.Enroll("default", "provider", now)
 	check(err)
 	check(n.Grant("reader", "provider", now))
-	check(save(path, state{DeviceID: id.String(), WG: n.Nodes[0].WG, TLS: n.Nodes[0].TLS, Pin: n.Pin}))
+	check(save(path, state{DeviceID: id.String(), WG: n.Nodes[0].WG, TLS: n.Nodes[0].TLS, Pin: n.Pin, RelaySeed: n.Nodes[0].Seed}))
+	origStateBytes, err := os.ReadFile(path)
+	check(err)
+	origStateInfo, err := os.Stat(path)
+	check(err)
+	origIno := origStateInfo.Sys().(*syscall.Stat_t).Ino
+
 	first, err := n.Build(now)
 	check(err)
 	next, err := n.Build(now + 1)
@@ -69,22 +106,209 @@ func TestRestartFloor(t *testing.T) {
 	}
 	for i, raw := range [][]byte{first, next} {
 		err := start(raw)
-		data, e := os.ReadFile(path)
+		pinBytes, e := os.ReadFile(pinPath)
 		check(e)
-		var current state
-		check(json.Unmarshal(data, &current))
-		if err == nil || current.Pin.Generation != uint64(i+1) {
-			t.Fatalf("generation %d, startup returned %v", current.Pin.Generation, err)
+		var current enrollment.Pin
+		check(json.Unmarshal(pinBytes, &current))
+		if err == nil || current.Generation != uint64(i+1) {
+			t.Fatalf("pin generation %d, startup returned %v", current.Generation, err)
 		}
-		info, e := os.Stat(path)
+		pinInfo, e := os.Stat(pinPath)
 		check(e)
-		if info.Mode().Perm() != 0600 {
-			t.Fatal(info.Mode())
+		if pinInfo.Mode().Perm() != 0600 {
+			t.Fatalf("pin.json mode %v, want 0600", pinInfo.Mode())
+		}
+		// pin.json must never contain WG, TLS, or RelaySeed private key material.
+		pinText := string(pinBytes)
+		for _, secret := range [][]byte{n.Nodes[0].WG, n.Nodes[0].TLS, n.Nodes[0].Seed} {
+			for _, repr := range []string{base64.StdEncoding.EncodeToString(secret), hex.EncodeToString(secret)} {
+				if strings.Contains(pinText, repr) {
+					t.Fatal("private key material leaked into pin.json")
+				}
+			}
+		}
+		// --state must remain byte-for-byte untouched (content, mode, mtime, inode).
+		afterBytes, e := os.ReadFile(path)
+		check(e)
+		afterInfo, e := os.Stat(path)
+		check(e)
+		if string(afterBytes) != string(origStateBytes) ||
+			afterInfo.Mode().Perm() != 0600 ||
+			!afterInfo.ModTime().Equal(origStateInfo.ModTime()) ||
+			afterInfo.Sys().(*syscall.Stat_t).Ino != origIno {
+			t.Fatal("--state file was modified during pin persistence")
 		}
 	}
+	// Known-bad control: legacy state still holds initial Pin, but pin.json is at generation 2.
+	// Restarting with generation 1 must fail closed with ROLLBACK.
 	if x, ok := errors.AsType[*w.Error](start(first)); !ok || x.Code != w.ROLLBACK {
 		t.Fatal("rollback not rejected", x)
 	}
+}
+
+func TestPinSeparationQuarantineAndSecurity(t *testing.T) {
+	now := uint64(time.Now().Unix()) - 5
+	n, err := enrollment.Init(now)
+	check(t, err)
+	id, err := n.Enroll("default", "reader", now)
+	check(t, err)
+	_, err = n.Enroll("default", "provider", now)
+	check(t, err)
+	check(t, n.Grant("reader", "provider", now))
+	fork := *n
+	first, err := n.Build(now)
+	check(t, err)
+	conflict, err := fork.Build(now + 1)
+	check(t, err)
+
+	makeEnv := func(t *testing.T) (dir, statePath, pinPath, bundlePath, sockPath string) {
+		t.Helper()
+		dir = t.TempDir()
+		check(t, os.Chmod(dir, 0700))
+		statePath = filepath.Join(dir, "state")
+		pinPath = pinFilePath(statePath)
+		bundlePath = filepath.Join(dir, "bundle")
+		sockPath = filepath.Join(dir, "occupied")
+		check(t, os.WriteFile(sockPath, nil, 0600))
+		check(t, save(statePath, state{DeviceID: id.String(), WG: n.Nodes[0].WG, TLS: n.Nodes[0].TLS, Pin: n.Pin}))
+		return
+	}
+
+	t.Run("post-quarantine-restart-fails-closed", func(t *testing.T) {
+		_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+		origBytes, err := os.ReadFile(statePath)
+		check(t, err)
+		// Boot gen 1 into pin.json.
+		check(t, os.WriteFile(bundlePath, first, 0600))
+		_ = run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+		// Feed conflicting bundle -> persists Quarantined: true into pin.json.
+		check(t, os.WriteFile(bundlePath, conflict, 0600))
+		err = run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+		if x, ok := errors.AsType[*w.Error](err); !ok || x.Code != w.EQUIVOCATION {
+			t.Fatalf("expected EQUIVOCATION on conflict, got %v", err)
+		}
+		var savedPin enrollment.Pin
+		rawPin, err := os.ReadFile(pinPath)
+		check(t, err)
+		check(t, json.Unmarshal(rawPin, &savedPin))
+		if !savedPin.Quarantined {
+			t.Fatal("pin.json did not persist Quarantined=true")
+		}
+		// state.json still untouched (Quarantined: false).
+		afterBytes, err := os.ReadFile(statePath)
+		check(t, err)
+		if string(afterBytes) != string(origBytes) {
+			t.Fatal("state.json modified during quarantine")
+		}
+		// Restarting with the original valid bundle must fail closed with EQUIVOCATION.
+		check(t, os.WriteFile(bundlePath, first, 0600))
+		err = run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+		if x, ok := errors.AsType[*w.Error](err); !ok || x.Code != w.EQUIVOCATION {
+			t.Fatalf("post-quarantine restart expected EQUIVOCATION, got %v", err)
+		}
+	})
+
+	t.Run("insecure-and-malformed-pin-rejected-before-engine", func(t *testing.T) {
+		for _, perm := range []os.FileMode{0644, 0640, 0604} {
+			t.Run("perm-"+perm.String(), func(t *testing.T) {
+				_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+				check(t, savePin(pinPath, n.Pin))
+				check(t, os.Chmod(pinPath, perm))
+				check(t, os.WriteFile(bundlePath, first, 0600))
+				err := run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+				if !errors.Is(err, errPrivatePin) {
+					t.Fatalf("expected errPrivatePin for mode %v, got %v", perm, err)
+				}
+			})
+		}
+
+		t.Run("symlink", func(t *testing.T) {
+			dir, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+			target := filepath.Join(dir, "real-pin.json")
+			check(t, savePin(target, n.Pin))
+			check(t, os.Symlink(target, pinPath))
+			check(t, os.WriteFile(bundlePath, first, 0600))
+			err := run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+			if err == nil {
+				t.Fatal("accepted symlinked pin.json")
+			}
+		})
+
+		t.Run("uid-mismatch", func(t *testing.T) {
+			_, _, pinPath, _, _ := makeEnv(t)
+			check(t, savePin(pinPath, n.Pin))
+			_, _, err := loadPin(pinPath, n.Pin, os.Geteuid()+1)
+			if !errors.Is(err, errPrivatePin) {
+				t.Fatalf("expected errPrivatePin on UID mismatch, got %v", err)
+			}
+		})
+
+		t.Run("corrupted-json", func(t *testing.T) {
+			_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+			check(t, os.WriteFile(pinPath, []byte("{corrupt"), 0600))
+			check(t, os.WriteFile(bundlePath, first, 0600))
+			err := run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+			if !errors.Is(err, errInvalidPin) {
+				t.Fatalf("expected errInvalidPin on corrupt JSON, got %v", err)
+			}
+		})
+
+		t.Run("unknown-json-field", func(t *testing.T) {
+			_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+			raw, err := json.Marshal(n.Pin)
+			check(t, err)
+			var m map[string]any
+			check(t, json.Unmarshal(raw, &m))
+			m["unexpected"] = 1
+			bad, err := json.Marshal(m)
+			check(t, err)
+			check(t, os.WriteFile(pinPath, bad, 0600))
+			check(t, os.WriteFile(bundlePath, first, 0600))
+			err = run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+			if !errors.Is(err, errInvalidPin) {
+				t.Fatalf("expected errInvalidPin on unknown field, got %v", err)
+			}
+		})
+
+		t.Run("trailing-json-token", func(t *testing.T) {
+			_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+			raw, err := json.Marshal(n.Pin)
+			check(t, err)
+			check(t, os.WriteFile(pinPath, append(raw, []byte(" {}")...), 0600))
+			check(t, os.WriteFile(bundlePath, first, 0600))
+			err = run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+			if !errors.Is(err, errInvalidPin) {
+				t.Fatalf("expected errInvalidPin on trailing token, got %v", err)
+			}
+		})
+
+		t.Run("mismatched-network-or-authority", func(t *testing.T) {
+			_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+			wrong := n.Pin
+			wrong.Network[0] ^= 1
+			check(t, savePin(pinPath, wrong))
+			check(t, os.WriteFile(bundlePath, first, 0600))
+			err := run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+			if !errors.Is(err, errInvalidPin) {
+				t.Fatalf("expected errInvalidPin on network mismatch, got %v", err)
+			}
+		})
+
+		t.Run("pin-lower-than-state-rejected", func(t *testing.T) {
+			_, statePath, pinPath, bundlePath, sockPath := makeEnv(t)
+			higher := n.Pin
+			higher.Generation = 5
+			check(t, save(statePath, state{DeviceID: id.String(), WG: n.Nodes[0].WG, TLS: n.Nodes[0].TLS, Pin: higher}))
+			lower := n.Pin
+			lower.Generation = 2
+			check(t, savePin(pinPath, lower))
+			check(t, os.WriteFile(bundlePath, first, 0600))
+			err := run(t.Context(), []string{"serve", "--state", statePath, "--bundle", bundlePath, "--socket", sockPath})
+			if x, ok := errors.AsType[*w.Error](err); !ok || x.Code != w.ROLLBACK {
+				t.Fatalf("expected ROLLBACK when pin.json lags state.json, got %v", err)
+			}
+		})
+	})
 }
 
 func check(t *testing.T, err error) {
@@ -251,7 +475,7 @@ func testRelay(t *testing.T, ctx context.Context, n *enrollment.Network, ids [2]
 		{"short seed", func(v *state) { v.RelaySeed = v.RelaySeed[:31] }},
 		{"reused key", func(v *state) { v.RelaySeed = v.WG }},
 		{"missing grant", func(v *state) { v.RelayGrantFile += ".missing" }},
-		{"empty peers", func(v *state) { v.RelayPeers = nil }},
+		{"empty grant path", func(v *state) { v.RelayGrantFile = "" }},
 		{"bad handle", func(v *state) {
 			v.RelayPeers = map[string]relayPeer{identity.DeviceID(ids[1]).String(): {Address: addr, Handle: initial[:15]}}
 		}},

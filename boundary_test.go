@@ -53,6 +53,18 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 			}
 		}
 		for _, target := range imports {
+			if within(source, modulePath+"/internal/tlsreload") {
+				if !standard[target] {
+					violations = append(violations, fmt.Sprintf("%s -> %s: internal/tlsreload must use Go standard library only", source, target))
+				}
+				continue
+			}
+			if within(source, modulePath+"/internal/telemetry") {
+				if !standard[target] {
+					violations = append(violations, fmt.Sprintf("%s -> %s: internal/telemetry must use Go standard library only", source, target))
+				}
+				continue
+			}
 			if !within(target, modulePath) {
 				if (within(source, modulePath+"/directory") || source == modulePath+"/cmd/ndx-ipd") &&
 					(within(target, "go.etcd.io/raft/v3") || target == "go.etcd.io/bbolt" || target == "github.com/miekg/dns" || target == "google.golang.org/protobuf/proto") {
@@ -76,8 +88,12 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 			switch {
 			case within(source, modulePath+"/core"):
 				forbidden = []string{"overlay", "relay", "directory", "enrollment", "cmd", "ingress"}
+			case within(source, modulePath+"/overlay/admission"):
+				forbidden = []string{"overlay/transport", "relay", "directory", "cmd", "ingress"}
 			case within(source, modulePath+"/overlay"):
 				forbidden = []string{"relay", "directory", "cmd", "ingress"}
+			case within(source, modulePath+"/relay") || within(source, modulePath+"/cmd/ndx-relay"):
+				forbidden = []string{"directory"}
 			}
 			for _, subtree := range forbidden {
 				if within(target, modulePath+"/"+subtree) {
@@ -169,7 +185,9 @@ func validateReplacements(module moduleEdit) []string {
 	for _, replacement := range module.Replace {
 		if replacement.New.Version == "" {
 			violations = append(violations, "filesystem module replacement: "+replacement.New.Path)
+			continue
 		}
+		violations = append(violations, fmt.Sprintf("module replacement: %s@%s", replacement.New.Path, replacement.New.Version))
 	}
 	return violations
 }
@@ -251,13 +269,63 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 			t.Fatalf("filesystem replacement must be rejected, got %v", violations)
 		}
 	})
+	t.Run("remote-replacement", func(t *testing.T) {
+		var module moduleEdit
+		if err := json.Unmarshal([]byte(`{"Replace":[{"New":{"Path":"github.com/cunicu/circl","Version":"v0.0.0-20230801113412-fec58fc7b5f6"}}]}`), &module); err != nil {
+			t.Fatal(err)
+		}
+		if violations := validateReplacements(module); len(violations) != 1 {
+			t.Fatalf("remote fork replacement must be rejected, got %v", violations)
+		}
+	})
+	t.Run("pq-psk-and-admission-boundaries", func(t *testing.T) {
+		for _, source := range []string{"core/crypto", "overlay/admission", "overlay/transport"} {
+			for _, dep := range []string{"cunicu.li/go-rosenpass", "github.com/cloudflare/circl/kem"} {
+				graph := importGraph{modulePath + "/" + source: {dep}}
+				if violations := validateBoundaries(graph, nil); len(violations) != 1 {
+					t.Fatalf("unapproved PQ-PSK import %s -> %s must be rejected, got %v", source, dep, violations)
+				}
+			}
+		}
+		for _, source := range []string{"core/crypto", "overlay/admission"} {
+			for _, target := range []string{modulePath + "/overlay/transport", "golang.zx2c4.com/wireguard/device"} {
+				graph := importGraph{modulePath + "/" + source: {target}}
+				if violations := validateBoundaries(graph, nil); len(violations) != 1 {
+					t.Fatalf("forbidden transport import %s -> %s must be rejected, got %v", source, target, violations)
+				}
+			}
+		}
+	})
+	t.Run("relay-directory-and-tlsreload-stdlib", func(t *testing.T) {
+		for _, source := range []string{"relay", "cmd/ndx-relay"} {
+			graph := importGraph{modulePath + "/" + source: {modulePath + "/directory/consensus"}}
+			if violations := validateBoundaries(graph, nil); len(violations) != 1 {
+				t.Fatalf("forbidden directory import %s -> directory/consensus must be rejected, got %v", source, violations)
+			}
+		}
+		for _, target := range []string{modulePath + "/directory/consensus", modulePath + "/core/wire", "example.com/thirdparty"} {
+			graph := importGraph{modulePath + "/internal/tlsreload": {target}}
+			if violations := validateBoundaries(graph, map[string]bool{"crypto/tls": true}); len(violations) != 1 {
+				t.Fatalf("non-stdlib import internal/tlsreload -> %s must be rejected, got %v", target, violations)
+			}
+		}
+	})
+	t.Run("telemetry-stdlib-only", func(t *testing.T) {
+		for _, target := range []string{modulePath + "/directory/consensus", modulePath + "/core/wire", "github.com/prometheus/client_golang/prometheus", "example.com/thirdparty"} {
+			graph := importGraph{modulePath + "/internal/telemetry": {target}}
+			if violations := validateBoundaries(graph, map[string]bool{"log/slog": true, "net/http": true}); len(violations) != 1 {
+				t.Fatalf("non-stdlib import internal/telemetry -> %s must be rejected, got %v", target, violations)
+			}
+		}
+	})
 }
 
 func TestPackageBoundaryAllowedControl(t *testing.T) {
 	graph := importGraph{
 		modulePath + "/core/wire":         {"github.com/fxamacker/cbor/v2"},
 		modulePath + "/core/identity":     {modulePath + "/core/wire", "fmt"},
-		modulePath + "/overlay/transport": {modulePath + "/core/identity", modulePath + "/overlay/address"},
+		modulePath + "/overlay/admission": {modulePath + "/core/wire", modulePath + "/enrollment", modulePath + "/overlay/address", modulePath + "/overlay/service"},
+		modulePath + "/overlay/transport": {modulePath + "/core/identity", modulePath + "/overlay/address", modulePath + "/overlay/admission", "golang.zx2c4.com/wireguard/device"},
 		modulePath + "/directory/state":   {modulePath + "/core/identity", modulePath + "/overlay/address"},
 		modulePath + "/overlayextra":      {modulePath + "/directory/state"},
 	}

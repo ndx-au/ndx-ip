@@ -18,12 +18,12 @@ import (
 )
 
 type Status struct {
-	ActiveStream                 string
-	Generation                   uint64
-	LastUpdateUnix               int64
-	Stale                        bool
-	Failovers, ConsecutiveErrors uint64
-	LastError                    string
+	ActiveStream                                  string
+	Generation                                    uint64
+	LastUpdateUnix                                int64
+	Stale                                         bool
+	Failovers, ConsecutiveErrors, RenewalFailures uint64
+	LastError                                     string
 }
 
 // Supervisor follows a fixed list of trusted origins. Configure before Run.
@@ -144,7 +144,7 @@ func (s *Supervisor) Run(ctx context.Context, client *http.Client, apply func([]
 			floor = uint64(view.Generation)
 			delay = initial
 			s.mu.Lock()
-			s.status = Status{ActiveStream: u.Scheme + "://" + u.Host + u.EscapedPath(), Generation: floor, LastUpdateUnix: time.Now().Unix(), Failovers: s.status.Failovers}
+			s.status = Status{ActiveStream: u.Scheme + "://" + u.Host + u.EscapedPath(), Generation: floor, LastUpdateUnix: time.Now().Unix(), Failovers: s.status.Failovers, RenewalFailures: s.status.RenewalFailures}
 			s.expires = rec.Body.End
 			s.mu.Unlock()
 			timer.Reset(timeout)
@@ -157,6 +157,7 @@ func (s *Supervisor) Run(ctx context.Context, client *http.Client, apply func([]
 		s.status.ActiveStream = ""
 		if fatal || ctx.Err() == nil {
 			s.status.ConsecutiveErrors++
+			s.status.RenewalFailures++
 			s.status.LastError = "directory stream interrupted"
 			if fatal {
 				s.status.LastError = "directory trust or activation failure"

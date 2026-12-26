@@ -22,6 +22,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Check formatting
         run: |
           files=$(gofmt -l .)
@@ -33,8 +36,12 @@ jobs:
         run: go vet ./...
       - name: Build
         run: go build ./...
-      - name: Test event checker
-        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Test event checker and release tools
+        run: python3 -B -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Test Python broker SDK fixtures
+        run: python3 -B -m unittest discover -s sdk/python -p 'test_*.py' -v
+      - name: Test TypeScript broker SDK fixtures
+        run: node --test sdk/typescript/test/*.test.ts
       - name: Test and require Linux socket passes
         shell: bash
         run: |
@@ -46,3 +53,26 @@ jobs:
             echo "Building $target"
             GOOS=${target%/*} GOARCH=${target#*/} go build ./...
           done
+
+  race-and-fuzz:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: '1'
+      GOFLAGS: '-p=2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Race detector tests
+        run: go test -race -count=1 ./...
+      - name: Fuzz smoke (core/wire)
+        run: go test -run=^$ -fuzz=^FuzzParse$ -fuzztime=5s ./core/wire
+      - name: Fuzz smoke (relay)
+        run: go test -run=^$ -fuzz=^FuzzControlFrames$ -fuzztime=5s ./relay

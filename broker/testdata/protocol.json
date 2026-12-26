@@ -14,9 +14,17 @@
   {"kind":"response","valid":true,"payload":{"status":200,"headers":{"Content-Type":["application/json"]},"body":"e30="}},
   {"kind":"response","valid":false,"payload":{"status":200,"headers":{},"body":"!"}},
   {"kind":"error","valid":true,"payload":{"status":403,"body":"DENIED\n"}},
-  {"kind":"error","valid":false,"payload":{"status":403,"body":"UNKNOWN\n"}},
-  {"kind":"error","valid":true,"payload":{"status":403,"body":"STALE\n"}},
+  {"kind":"error","valid":true,"payload":{"status":403,"body":"POLICY\n"}},
   {"kind":"error","valid":true,"payload":{"status":403,"body":"REPLAY\n"}},
   {"kind":"error","valid":true,"payload":{"status":403,"body":"REVOKED\n"}},
-  {"kind":"error","valid":true,"payload":{"status":403,"body":"LIMIT\n"}}
+  {"kind":"error","valid":true,"payload":{"status":503,"body":"STALE\n"}},
+  {"kind":"error","valid":true,"payload":{"status":503,"body":"UNAVAILABLE\n"}},
+  {"kind":"error","valid":true,"payload":{"status":413,"body":"LIMIT\n"}},
+  {"kind":"error","valid":true,"payload":{"status":429,"body":"LIMIT\n"}},
+  {"kind":"error","valid":true,"payload":{"status":502,"body":"UNAVAILABLE\n"}},
+  {"kind":"error","valid":false,"payload":{"status":403,"body":"UNKNOWN\n"}},
+  {"kind":"error","valid":false,"payload":{"status":403,"body":"STALE\n"}},
+  {"kind":"error","valid":false,"payload":{"status":403,"body":"UNAVAILABLE\n"}},
+  {"kind":"error","valid":false,"payload":{"status":403,"body":"LIMIT\n"}},
+  {"kind":"error","valid":false,"payload":{"status":502,"body":"DENIED\n"}}
 ]

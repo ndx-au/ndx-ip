@@ -25,8 +25,9 @@ Broker isolation fits three high-assurance scenarios:
 `ndx-netd` enforces strict non-oracle guarantees:
 
 - The broker keeps `WG` and `TLS` private keys in a `0600` state file inside a `0700` daemon-owned directory.
-- The Unix domain socket uses mode `0600` owned by the client UID.
-- On Linux and OpenBSD, every connection undergoes `SO_PEERCRED` verification against `--uid`; FreeBSD enforces `LOCAL_PEERCRED`.
+- The Unix domain socket uses mode `0600` owned by the client UID (`--uid`). On Linux systemd deployments, `ndx-netd.service` uses minimal `CAP_CHOWN` to `chown` the socket to `--uid` while keeping `ndx-ipd` and `ndx-relay` with empty capability sets (see [`deploy/README.md`](../deploy/README.md)).
+- On Linux and OpenBSD, every connection undergoes `SO_PEERCRED` verification against `--uid`; FreeBSD and macOS (`darwin/arm64`) enforce `LOCAL_PEERCRED`.
+- `broker.Server` maintains a bounded per-`(capability, generation)` HTTP/2 connection pool so distinct capabilities never share streams and revoked or rotated generations are evicted immediately.
 - Every `POST` request requires a single-use `Ndx-Request-Id` nonce fetched from `GET /broker/v1/identity` within 30 seconds.
 - `POST /broker/v1/call` refuses arbitrary URLs, blocks HTTP redirects, caps response bodies at 1 MiB, caps C2 JSON request bodies at 256 KiB, and caps call duration at 30 seconds.
 - C1 reads allow `GET` with empty bodies only; C2 writes require `POST`, a non-read action token, a valid `OperationID` (`X-Ndx-Operation-Id`), and signed C2 capability and grant authorization.
@@ -81,12 +82,17 @@ sudo install -d -m 0710 -o ndx-netd -g appuser /run/ndx-netd
 
 <!-- ndx-ste-mode: description -->
 
-`ndx-netd` saves updated trust pins back into `device.json` atomically before activating a new view.
+`ndx-netd` treats `device.json` as immutable after startup (never rewriting `WG`, `TLS`, or `RelaySeed` private keys) and atomically persists updated `enrollment.Pin` trust state to sibling `pin.json` (`0600`) in the same `0700` state directory before activating a new view. Legacy deployments without `pin.json` initialize from `Pin` in `device.json` and migrate automatically on first persist.
 Online mode uses `snapshot.Supervisor` to rotate across `Streams` on disconnect or after 50 seconds without a complete update, enforcing the persisted `minimum_generation` floor while expired views fail closed.
 Note: `Streams` replaces the removed singular `Stream` field.
 On permanent trust, revocation, rollback, or quarantine failures, `ndx-netd` stops immediately.
 Directory client TLS certificates reload atomically on new handshakes while preserving the provisioned SPKI.
 Optional `RelayURL`, `RelayPin`, `RelaySeed`, `RelayGrantFile`, `RelayDirect`, and `RelayPeers` fields enable `ndx-relay` `HybridBind` traversal with proactive `RelayGrant` renewal (within the 60-second limit), session handle continuity, and automatic handle updates from authenticated `PeerView` streams.
+Optional CLI flags on `ndx-netd serve`:
+
+- `--ingress FILE`: enables optional `PNX1` authenticated HTTP ingress routing.
+- `--metrics-listen ADDR`: exposes optional loopback-only Prometheus `0.0.4` `/metrics` (disabled by default; metrics are always available on the authenticated Unix socket at `GET /broker/v1/metrics`).
+- `--log-format <text|json>` and `--log-level <debug|info|warn|error>`: configure structured `log/slog` output.
 
 ## Step 2: Call services from Go with broker.Client
 
@@ -148,9 +154,31 @@ writeRes, err := client.Call(ctx, broker.Call{
 
 A C1 read grant cannot authorize a C2 `POST` call and returns HTTP `403`.
 
-## Step 3: Call services from Python or shell over HTTP-on-Unix
+## Step 3: Call services from Python, TypeScript, or shell over HTTP-on-Unix
 
-Non-Go runtimes talk directly to `/broker/v1/*` over the Unix socket.
+Zero-dependency thin client SDKs for Python (`sdk/python/ndx_broker`) and TypeScript (`sdk/typescript`) implement `/broker/v1/*` nonce acquisition, client-side C1/C2 request validation, 2 MiB framing caps, error mapping, and `PNX1` header verification against the pinned `broker/testdata/protocol.json` and `ingress/phc/testdata/frames.json` test vectors.
+
+```python
+from ndx_broker import BrokerClient, Call
+
+client = BrokerClient("/run/ndx-netd/ip.sock")
+me = client.identity()
+resp = client.call(
+    Call(
+        name="sensor.east.ndx.internal",
+        service_name="inventory",
+        action="read",
+        consequence=1,
+        method="GET",
+        path="/inventory",
+    )
+)
+print(me.generation, resp.status, resp.body.decode())
+```
+
+See [`sdk/python/README.md`](../sdk/python/README.md) and [`sdk/typescript/README.md`](../sdk/typescript/README.md) for installation and full API usage.
+
+Shell scripts and other runtimes can also talk directly to `/broker/v1/*` over the Unix socket:
 
 <!-- ndx-ste-mode: procedure -->
 
@@ -175,7 +203,7 @@ curl -sS --unix-socket /run/ndx-netd/ip.sock \
 <!-- ndx-ste-mode: description -->
 
 The JSON response contains `status`, `headers`, and base64-encoded `body`.
-Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the protocol error code in the response body.
+Every error response carries the plain-text protocol error code in the response body with a differentiated HTTP status: `403` for policy, authorization, replay, or revocation rejections (`DENIED`, `POLICY`, `REPLAY`, `REVOKED`, `TRUST`, `EQUIVOCATION`, `SCOPE`), `413` for size or nonce-capacity limits (`LIMIT`), `429` for concurrency-slot saturation (`LIMIT`), `502` for upstream transport or timeout failures (`UNAVAILABLE`), and `503` for stale or unavailable overlay state (`STALE`, `UNAVAILABLE`).
 
 ## Broker endpoints summary
 
@@ -183,6 +211,7 @@ Any policy rejection, stale view, or replayed nonce returns HTTP `403` with the 
 |---|---|
 | `GET /broker/v1/identity` | Returns public `ndi:` ID, incarnation, generation, peer count, and a fresh `Ndx-Request-Id` header |
 | `GET /broker/v1/diagnostics` | Returns local lifecycle metadata for directory stream failover, generation, and relay renewal |
+| `GET /broker/v1/metrics` | Returns Prometheus `0.0.4` telemetry (`ndx_netd_generation`, `ndx_netd_stale`, `ndx_netd_peers`, `ndx_netd_broker_requests_total`) |
 | `GET /broker/v1/resolve?name=<fqdn>` | Resolves a viewer-scoped name and returns services and stale status |
 | `POST /broker/v1/verify` | Tests a `service.ServiceRef` (and optional base64 signed evidence) against the live view |
 | `POST /broker/v1/call` | Executes one authorized C1 read or C2 write over hybrid TLS 1.3 and WireGuard |

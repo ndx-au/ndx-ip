@@ -1,0 +1,17 @@
+{
+  "name": "@ndx-au/ndx-broker",
+  "version": "0.1.0",
+  "description": "Thin zero-dependency TypeScript client SDK for ndx-netd /broker/v1/ Unix socket IPC and PNX1 framing.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {}
+}

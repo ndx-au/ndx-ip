@@ -1,0 +1,835 @@
+{
+  "schema_version": "1.0",
+  "repository": "ndx-au/ndx-ip",
+  "reconciled_at": "2026-12-26T09:31:36Z",
+  "roadmap_path": "ROADMAP.md",
+  "roadmap_sha256": "db4d627e5137d0d3a82b596f2c58b4728089c255baa766656b477ee66cf0c396",
+  "phases": {
+    "P00": {
+      "milestone": "M0",
+      "title": "Bootstrap Go module, CI, and boundary checks",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M000.001.bootstrap-go-module-and-boundaries.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; verified in docs/overhaul-audit.md."
+    },
+    "P01": {
+      "milestone": "M1",
+      "title": "Core wire codec, identity, authority, and PQ-agile signatures",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M001.001.core-crypto-conformance-and-ndxctl.md",
+        ".progress/fixes/F000001.qa-remediation-bundle-publication-and-ci.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; 54 conformance vectors verified in docs/overhaul-audit.md."
+    },
+    "P02": {
+      "milestone": "M1",
+      "title": "Capability/revocation evaluator and ndxctl Mode 0 tooling",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M001.001.core-crypto-conformance-and-ndxctl.md",
+        ".progress/fixes/F000001.qa-remediation-bundle-publication-and-ci.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption."
+    },
+    "P03": {
+      "milestone": "M2",
+      "title": "Embedded IPv6 WireGuard overlay and mandatory hybrid TLS",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M002.001.embedded-wireguard-overlay-and-mode0-demo.md",
+        ".progress/general/G000005.tcp-stream-service-transport.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption."
+    },
+    "P04": {
+      "milestone": "M2",
+      "title": "Mode 0 static Alpine proving demo and negative security gates",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M002.001.embedded-wireguard-overlay-and-mode0-demo.md",
+        ".progress/milestone/M002.002.verify-udp-demo-and-ste-readmes.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption."
+    },
+    "P05": {
+      "milestone": "M3",
+      "title": "Encrypted WSS relay (ndx-relay) and HybridBind",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M003.001.encrypted-wss-relay-and-hybrid-bind.md",
+        ".progress/milestone/M003.002.verify-relay-tcp-and-ste-readme.md",
+        ".progress/general/G000003.relay-directory-broker.md",
+        ".progress/general/G000006.netd-relay-and-stream-reconnect.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; security/operability audit defects tracked in M5-M6 (P09-P12)."
+    },
+    "P06": {
+      "milestone": "M3",
+      "title": "Mode 1/2 directory (ndx-ipd) and *.ndx.internal DNS",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M003.003.directory-raft-and-local-dns.md",
+        ".progress/milestone/M003.004.verify-p06-and-push.md",
+        ".progress/general/G000009.wave1-managed-online-lifecycle.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; Raft ReadStates/scaling/runtime audit defects tracked in M5-M6 (P09-P11)."
+    },
+    "P07": {
+      "milestone": "M4",
+      "title": "Out-of-process broker (ndx-netd)",
+      "status": "historical_implemented",
+      "complete": true,
+      "required_slices": [],
+      "historical_evidence": [
+        ".progress/milestone/M004.001.out-of-process-broker-ndx-netd.md",
+        ".progress/milestone/M004.002.verify-unix-socket-broker.md",
+        ".progress/general/G000008.renewal-cert-refresh-and-pnx1-ingress.md",
+        ".progress/general/G000009.wave1-managed-online-lifecycle.md",
+        "docs/overhaul-audit.md"
+      ],
+      "notes": "Implemented prior to GitHub workslice issue adoption; separate-UID external qualification tracked in P13."
+    },
+    "P08": {
+      "milestone": "M4",
+      "title": "Strict PQ WireGuard transport (PQ_STRICT) qualification",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
+      "required_slices": [
+        {
+          "id": "P08-S01",
+          "title": "[P08-S01] Author PQ_STRICT architecture ADR (0003) and enforce PQ-PSK/no-replace boundaries",
+          "issue_number": 20,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/20",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:11Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/20#issuecomment-8081171615"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P08-S02",
+          "title": "[P08-S02] Add ProfilePQStrict (Profile 2) constants, downgrade-safe enrollment verification, and admission exposure",
+          "issue_number": 21,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/21",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:15Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/21#issuecomment-8081172983"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P08-S03",
+          "title": "[P08-S03] Implement fail-closed PQ_STRICT Engine/filter state machine, PQPSKProvider interface, and live wireguard-go PSK rotation",
+          "issue_number": 22,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/22",
+          "depends_on": [
+            "P08-S01",
+            "P08-S02"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:19Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/22#issuecomment-8081174484"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P08-S04",
+          "title": "[P08-S04] Add pure-Go RosenpassFileProvider adapter, end-to-end PQ_STRICT integration tests, and known-bad controls",
+          "issue_number": 23,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/23",
+          "depends_on": [
+            "P08-S03"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:23Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/23#issuecomment-8081176364"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P08-S05",
+          "title": "[P08-S05] Integrated P08 phase-exit verification, 7-target cross-build gates, and known-bad controls",
+          "issue_number": 24,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/24",
+          "depends_on": [
+            "P08-S01",
+            "P08-S02",
+            "P08-S03",
+            "P08-S04"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:43:16Z",
+          "comments_count": 2,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/24#issuecomment-8081177936",
+            "https://github.com/ndx-au/ndx-ip/issues/24#issuecomment-8081608318",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51876911922",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51876917417"
+          ],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": [],
+      "notes": "Independently verified PHASE_CLEAN in Pass 1 at 579351f (implementation 5b65b00); Milestone M4 (P07-P08) complete. Direct cunicu.li/go-rosenpass@v0.5.42 import rejected per ADR 0003; delivered pure-Go PQPSKProvider + RosenpassFileProvider with fail-closed PQ_STRICT enforcement."
+    },
+    "P09": {
+      "milestone": "M5",
+      "title": "Online trust-pin enforcement, relay crash/lock fixes, and Raft ReadStates repair",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
+      "required_slices": [
+        {
+          "id": "P09-S01",
+          "title": "[P09-S01] Enforce and persist online EQUIVOCATION quarantine and local-device REVOKED teardown",
+          "issue_number": 8,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/8",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T21:55:15Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/8#issuecomment-8077333556"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S02",
+          "title": "[P09-S02] Harden relay.Client DRAIN frame bounds and add control-frame fuzz/unit tests",
+          "issue_number": 9,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/9",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T21:55:18Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/9#issuecomment-8077334227"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S03",
+          "title": "[P09-S03] Pre-compile relay.Trust snapshot outside forwarding lock in relay.Server",
+          "issue_number": 11,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/11",
+          "depends_on": [
+            "P09-S02"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T21:55:20Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/11#issuecomment-8077334912"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S04",
+          "title": "[P09-S04] Queue premature Raft ReadStates, deduplicate floor proposals, and fix HTTPS link client lifecycle",
+          "issue_number": 10,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/10",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T21:55:22Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/10#issuecomment-8077335619"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S05",
+          "title": "[P09-S05] Align overlay/resolver 300s stale-grace cap and refresh consensus.Certificates.NotAfterUnix",
+          "issue_number": 12,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/12",
+          "depends_on": [
+            "P09-S04"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T21:55:24Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/12#issuecomment-8077336277"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P09-S06",
+          "title": "[P09-S06] Integrated P09 phase-exit verification, cross-build gates, and known-bad controls",
+          "issue_number": 13,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/13",
+          "depends_on": [
+            "P09-S01",
+            "P09-S02",
+            "P09-S03",
+            "P09-S04",
+            "P09-S05"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:12:35Z",
+          "comments_count": 2,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/13#issuecomment-8077336862",
+            "https://github.com/ndx-au/ndx-ip/issues/13#issuecomment-8077653111"
+          ],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": []
+    },
+    "P10": {
+      "milestone": "M5",
+      "title": "Async overlay accept, daemon hygiene, and race/CLI test gates",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
+      "required_slices": [
+        {
+          "id": "P10-S01",
+          "title": "[P10-S01] Move Engine.secure() TLS handshakes onto bounded async workers in AcceptVerified",
+          "issue_number": 14,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/14",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:44:57Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/14#issuecomment-8078243157"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S02",
+          "title": "[P10-S02] Enforce 0600, owner-UID, and DisallowUnknownFields validation on ndx-ipd --bootstrap",
+          "issue_number": 15,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/15",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:00Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/15#issuecomment-8078243959"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S03",
+          "title": "[P10-S03] Make version.Version stampable via -ldflags -X and differentiate broker HTTP error statuses",
+          "issue_number": 16,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/16",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:03Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/16#issuecomment-8078244864"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S04",
+          "title": "[P10-S04] Separate immutable key material from mutable pin.json in cmd/ndx-netd with backward-compatible migration",
+          "issue_number": 17,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/17",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-25T22:45:06Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/17#issuecomment-8078245836"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S05",
+          "title": "[P10-S05] Add cmd/ndx-relay test suite and Linux CGO_ENABLED=1 race + fuzz-seed CI job",
+          "issue_number": 18,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/18",
+          "depends_on": [
+            "P10-S01",
+            "P10-S02",
+            "P10-S03",
+            "P10-S04"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T00:17:27Z",
+          "comments_count": 3,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8078246719",
+            "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8078888522",
+            "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8079933040",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51869065782"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P10-S06",
+          "title": "[P10-S06] Integrated P10 phase-exit verification, cross-build gates, and known-bad controls",
+          "issue_number": 19,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/19",
+          "depends_on": [
+            "P10-S01",
+            "P10-S02",
+            "P10-S03",
+            "P10-S04",
+            "P10-S05"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T00:37:37Z",
+          "comments_count": 4,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8078247726",
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8078888840",
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8079933767",
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8080318479",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51869801500"
+          ],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": []
+    },
+    "P11": {
+      "milestone": "M6",
+      "title": "Compacted authority checkpoints and dynamic ndx-ipd operations",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
+      "required_slices": [
+        {
+          "id": "P11-S01",
+          "title": "[P11-S01] Author compacted checkpoint & dynamic ndx-ipd operations ADR (0004) confirming v3.0-draft wire compatibility",
+          "issue_number": 25,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/25",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:39Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/25#issuecomment-8082693127"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S02",
+          "title": "[P11-S02] Implement v3.0-draft compacted AuthorityCheckpoint verification in core/revocation and enrollment",
+          "issue_number": 26,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/26",
+          "depends_on": [
+            "P11-S01"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T03:28:28Z",
+          "comments_count": 3,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/26#issuecomment-8082693972",
+            "https://github.com/ndx-au/ndx-ip/issues/26#issuecomment-8083505973",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S03",
+          "title": "[P11-S03] Implement O(1) compacted cold-sync serving in directory/state and directory/snapshot past 5,000+ generations",
+          "issue_number": 27,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/27",
+          "depends_on": [
+            "P11-S02"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:45Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/27#issuecomment-8082694921"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S04",
+          "title": "[P11-S04] Derive snapshot.API.Viewers dynamically from IPNodeRecords and add runtime relay Mappings and admin rotation in ndx-ipd",
+          "issue_number": 28,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/28",
+          "depends_on": [
+            "P11-S03"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T03:28:31Z",
+          "comments_count": 3,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/28#issuecomment-8082695803",
+            "https://github.com/ndx-au/ndx-ip/issues/28#issuecomment-8083506595",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S05",
+          "title": "[P11-S05] Implement controlled Mode 2 etcd/raft voter replacement (ConfChange), recovery tests, and operational runbook",
+          "issue_number": 29,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/29",
+          "depends_on": [
+            "P11-S04"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:51Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/29#issuecomment-8082696597"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S06",
+          "title": "[P11-S06] Integrated P11 phase-exit verification, 7-target cross-build gates, and known-bad controls",
+          "issue_number": 30,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/30",
+          "depends_on": [
+            "P11-S01",
+            "P11-S02",
+            "P11-S03",
+            "P11-S04",
+            "P11-S05"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T03:41:00Z",
+          "comments_count": 4,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8082697448",
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8083507170",
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8083716910",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889872308",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51890575958",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51890580686"
+          ],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": [],
+      "notes": "Independently verified PHASE_CLEAN in Pass 2 at 96637cb (implementation e442604); Pass 1 findings F01 (#28, P11-S04) and F02 (#26, P11-S02) verified fixed with isolated known-bad controls and zero races/regressions, phase-fix-P11.md deleted, and #30 (P11-S06) closed as completed."
+    },
+    "P12": {
+      "milestone": "M6",
+      "title": "Hot-reloadable ndx-relay and live-diffing overlay/transport",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
+      "required_slices": [
+        {
+          "id": "P12-S01",
+          "title": "[P12-S01] Extract internal/tlsreload and add hot-reloadable TLS, SIGHUP trust reload, graceful Drain flush, and authenticated /diagnostics to ndx-relay",
+          "issue_number": 31,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/31",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:22Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/31#issuecomment-8084901885"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S02",
+          "title": "[P12-S02] Add HybridBind UpsertPeer/RemovePeer, authenticated direct endpoint refresh/discovery, and hardened forged-UDP checks",
+          "issue_number": 32,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/32",
+          "depends_on": [
+            "P12-S01"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:25Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/32#issuecomment-8084902729"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S03",
+          "title": "[P12-S03] Implement Engine.SetEndpoints, live per-peer/flow/session diffing on generation bumps (preserving PQ_STRICT), and safe Engine.Close teardown",
+          "issue_number": 33,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/33",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T05:32:44Z",
+          "comments_count": 3,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/33#issuecomment-8084903482",
+            "https://github.com/ndx-au/ndx-ip/issues/33#issuecomment-8085621788",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51902888656",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51902884530"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S04",
+          "title": "[P12-S04] Wire dynamic Mode 1/2 peer and relay endpoints from verified views in cmd/ndx-netd",
+          "issue_number": 34,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/34",
+          "depends_on": [
+            "P12-S02",
+            "P12-S03"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:31Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/34#issuecomment-8084904348"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S05",
+          "title": "[P12-S05] Add bounded per-(capability, generation) HTTP/2 connection pooling in broker.Server with strict isolation and immediate eviction",
+          "issue_number": 35,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/35",
+          "depends_on": [
+            "P12-S03"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:34Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/35#issuecomment-8084905206"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S06",
+          "title": "[P12-S06] Integrated P12 phase-exit verification, 7-target cross-build gates, and known-bad controls",
+          "issue_number": 36,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/36",
+          "depends_on": [
+            "P12-S01",
+            "P12-S02",
+            "P12-S03",
+            "P12-S04",
+            "P12-S05"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T05:44:58Z",
+          "comments_count": 4,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8084906038",
+            "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8085238838",
+            "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8085622601",
+            "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8085829277",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51899053130",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51899058570",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51899184203",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51899188365",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51902888656",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51902884530",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51903591933",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51903586446"
+          ],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": [],
+      "notes": "Independently verified PHASE_CLEAN in Pass 2 at 6f4bf37 (Fix Pass 1 implementation 33884b0); Pass 1 finding F01 (#33, P12-S03) verified fixed with isolated known-bad controls and zero races/regressions, phase-fix-P12.md deleted, #36 (P12-S06) closed as completed, and Milestone M6 (P11-P12) complete alongside P08, P09, and P10."
+    },
+    "P13": {
+      "milestone": "M7",
+      "title": "Structured observability, reproducible releases, and thin broker SDKs",
+      "status": "in_progress",
+      "complete": false,
+      "earliest_eligible_slice": "P13-S04",
+      "required_slices": [
+        {
+          "id": "P13-S01",
+          "title": "[P13-S01] Add pure-stdlib log/slog structured logging and Prometheus metrics endpoints across ndx-ipd, ndx-relay, and ndx-netd",
+          "issue_number": 37,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/37",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T07:18:52Z",
+          "comments_count": 3,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/37#issuecomment-8086681026",
+            "https://github.com/ndx-au/ndx-ip/issues/37#issuecomment-8087453177",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913903783",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913909444"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S02",
+          "title": "[P13-S02] Add reproducible 7-target static release builder, release workflow, and systemd/BSD service unit templates",
+          "issue_number": 38,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/38",
+          "depends_on": [
+            "P13-S01"
+          ],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T07:18:53Z",
+          "comments_count": 3,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/38#issuecomment-8086682030",
+            "https://github.com/ndx-au/ndx-ip/issues/38#issuecomment-8087453404",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913903783",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913909444"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S03",
+          "title": "[P13-S03] Implement thin Python and TypeScript /broker/v1/ client SDKs verified against pinned protocol fixtures and live ndx-netd",
+          "issue_number": 39,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/39",
+          "depends_on": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T06:34:02Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/39#issuecomment-8086682843"
+          ],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S04",
+          "title": "[P13-S04] External qualification drills: separate-UID ndx-netd + Mode 2 failover, multi-host NAT via ndx-relay, and native BSD/macOS suites",
+          "issue_number": 40,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/40",
+          "depends_on": [
+            "P13-S01",
+            "P13-S02",
+            "P13-S03"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T09:30:57Z",
+          "comments_count": 5,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8086683757",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8087453640",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089769470",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51925077282",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51925072577",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51925073002",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51926629814",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51926623395"
+          ],
+          "blocking_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8086683757",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8087120215",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8087453640",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089769470"
+          ]
+        },
+        {
+          "id": "P13-S05",
+          "title": "[P13-S05] Integrated P13 phase-exit verification, release/SDK/telemetry gates, and honest external-qualification status",
+          "issue_number": 41,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/41",
+          "depends_on": [
+            "P13-S01",
+            "P13-S02",
+            "P13-S03",
+            "P13-S04"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T07:31:06Z",
+          "comments_count": 4,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8086684133",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51909784955",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51909788479",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51909978537",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51909984656",
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087453868",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913903783",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51913909444",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51914650314",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51914654613",
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087665871"
+          ],
+          "blocking_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087120460",
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8087665871"
+          ]
+        }
+      ],
+      "flags": [
+        "external_qualification_blocked:P13-S04(F04)"
+      ],
+      "notes": "Independent ndx-verify-phase P13 Pass 2 at 75504e5 cleared all local defects (F01, F02, F03; local_code_defects: 0). Deterministic bbolt corruption test fix 3683ab9 restored green GitHub Actions CI (Go checks #51925077282 / #51925072577 / #51926629814 / #51926623395, CodeQL #51925073002). External lab qualification verified Drill 1 (5-host Linux separate-UID + Mode 2 failover + 2-of-3 quorum-loss 409), Drill 2 (4-host Linux relay-only NAT + SIGHUP revocation + SIGTERM DRAIN reconnect), Drill 3 OpenBSD 8.0 amd64 (all 23 packages + TestSocket/peer-credentials, #40#issuecomment-8089431073), and Drill 3 macOS darwin/arm64 (Darwin 27.3.0, go1.27.5, all 23 packages + TestSocket/peer-credentials, #40#issuecomment-8089769470) PASS. P13-S04 (#40), P13-S05 (#41), and phase-fix-P13.md remain OPEN strictly for remaining Drill 3 native FreeBSD execution (F04)."
+    }
+  },
+  "flags": {
+    "missing_mappings": [],
+    "closures_lacking_evidence": [],
+    "closed_not_planned": []
+  }
+}

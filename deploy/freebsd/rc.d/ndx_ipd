@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# PROVIDE: ndx_ipd
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="ndx_ipd"
+rcvar="ndx_ipd_enable"
+
+load_rc_config "$name"
+
+: "${ndx_ipd_enable:=NO}"
+: "${ndx_ipd_user:=_ndx_ipd}"
+: "${ndx_ipd_data_dir:=/var/db/ndx-ipd}"
+: "${ndx_ipd_listen:=[::1]:9443}"
+: "${ndx_ipd_tls_cert:=/usr/local/etc/ndx-ipd/server.pem}"
+: "${ndx_ipd_tls_key:=/usr/local/etc/ndx-ipd/server.key}"
+: "${ndx_ipd_bootstrap:=/usr/local/etc/ndx-ipd/bootstrap.json}"
+: "${ndx_ipd_flags:=--mode 1 --log-format json --log-level info}"
+
+pidfile="/var/run/${name}.pid"
+procname="/usr/local/bin/ndx-ipd"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -r -f -u ${ndx_ipd_user} ${procname} serve --data-dir ${ndx_ipd_data_dir} --listen ${ndx_ipd_listen} --tls-cert ${ndx_ipd_tls_cert} --tls-key ${ndx_ipd_tls_key} --bootstrap ${ndx_ipd_bootstrap} ${ndx_ipd_flags}"
+
+run_rc_command "$1"

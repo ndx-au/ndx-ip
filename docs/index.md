@@ -23,9 +23,10 @@ All overlay traffic runs inside userspace WireGuard (`wireguard-go` and `gvisor/
 - Customer-owned roots: each organization generates its own Ed25519 and FIPS 204 ML-DSA-87 dual root key and 2-of-3 encrypted recovery shares.
 - Zero ambient trust: peers admit only authenticated WireGuard endpoints backed by signed `ServiceGrant` and `IPCapability` chains.
 - Default-deny L4 filtering: the userspace packet gate drops unauthorized protocols, ports, and reverse initiations before packets reach application handlers.
-- Mandatory hybrid post-quantum TLS 1.3: every service stream requires `X25519MLKEM768` or `SecP384r1MLKEM1024`, rejects classical fallback, and binds the capability ID to the TLS transcript.
+- Mandatory hybrid post-quantum TLS 1.3: every service stream requires `X25519MLKEM768` or `SecP384r1MLKEM1024`, rejects classical fallback, and binds the capability ID to the TLS transcript. High-assurance zones can additionally enforce `ProfilePQStrict` (`Profile 2`) for WireGuard post-quantum preshared keys (`PQPSKProvider` / `RosenpassFileProvider`).
 - Monotonic history: clients persist trust pins before activation, reject lower generations (`ROLLBACK`), and quarantine equivocating device incarnations (`EQUIVOCATION`).
 - Strict package isolation: `core/` and `overlay/` never import `directory/`, `relay/`, or CLI packages.
+- Built-in observability and thin non-Go SDKs: all three daemons (`ndx-ipd`, `ndx-relay`, `ndx-netd`) emit pure-stdlib `log/slog` logs and Prometheus `0.0.4` metrics, and zero-dependency Python (`sdk/python`) and TypeScript (`sdk/typescript`) clients speak `/broker/v1/` and `PNX1`.
 
 ## Deployment modes
 
@@ -49,6 +50,7 @@ Read the chapters in order or jump directly to the tutorial for your use case:
 | [Directory HA and DNS tutorial](directory-ha-dns-tutorial.md) | Guide | Deploy Mode 1 and Mode 2 `ndx-ipd` Raft clusters, stream `ZoneDelta` updates, and serve `*.ndx.internal` DNS |
 | [Broker isolation tutorial](broker-isolation-tutorial.md) | Guide | Isolate keys in `ndx-netd` for non-Go runtimes, containers, and AI agents |
 | [Security and recovery playbook](security-recovery-playbook.md) | Playbook | Execute 2-of-3 root recovery, live revocation, quarantine response, and forward-only rollback |
+| [External qualification drills](qualification-drills.md) | Playbook | Run separate-UID `ndx-netd` + Mode 2 failover, multi-host NAT `ndx-relay`, and native OpenBSD/FreeBSD/macOS drills |
 | [API and CLI reference](api-reference.md) | Reference | Inspect all wire record kinds, error codes, Go interfaces, and CLI flags |
 
 For AI coding agents integrating `ndx-ip` into external software, read [AGENTS-IMPLEMENT.md](../AGENTS-IMPLEMENT.md).
@@ -59,3 +61,5 @@ Read these architectural decision records for low-level transport and consensus 
 
 - [ADR 0001: Relay authentication and endpoint identity](decisions/0001-relay-bind.md)
 - [ADR 0002: Directory publication and recovery](decisions/0002-directory-publication.md)
+- [ADR 0003: Strict post-quantum WireGuard transport (`PQ_STRICT`)](decisions/0003-pq-strict-transport.md)
+- [ADR 0004: Compacted authority checkpoints and dynamic `ndx-ipd` operations](decisions/0004-compacted-checkpoints-and-dynamic-directory.md)

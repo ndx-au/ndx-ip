@@ -35,6 +35,20 @@ Direct transmission resumes after authenticated endpoint adoption.
 `ConfirmDirect` is also available to integrations with an independent authenticated
 progress signal; raw UDP receive events must never call it.
 
+Runtime peer mutations (`UpsertPeer`, `UpdateDirect`, `RemovePeer`) validate the
+synthetic IPv6 address (non-zero port, empty zone, not IPv4-in-IPv6), non-zero
+handle, and optional direct endpoint before mutating `HybridBind` state. Changing
+a peer's direct endpoint advances a per-peer direct generation counter and resets
+stale direct progress and probe backoff so authenticated probing begins promptly
+while WSS carries traffic seamlessly; pre-update observed endpoints cannot
+overwrite the updated direct endpoint. For NAT port-rebind discovery on a unique
+direct-configured peer IP, `HybridBind` attaches the observed UDP source to the
+received `endpoint` without mutating `p.direct` or `p.progress` on receive; the
+observed source is adopted only after WireGuard cryptographically authenticates
+the peer and sends a handshake response (type 2) or encrypted transport packet
+(type 4) to that endpoint (never on cookie response type 3). Unknown or forged
+UDP packets never promote direct progress or hijack direct endpoints.
+
 `Client.Receive` owns reading, including ping/pong handling and reconnect. A new
 connection obtains a fresh grant, TLS exporter, HELLO challenge and session handle.
 Callers must renew short-lived grants and scoped peer mappings using an

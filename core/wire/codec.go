@@ -310,7 +310,7 @@ func valid(v reflect.Value) bool {
 	case Mode:
 		return x <= 2
 	case Profile:
-		return x == 1 || x == 2
+		return x == ProfileStandard || x == ProfilePQStrict
 	case Protocol:
 		return x == 6 || x == 17
 	case Locality:

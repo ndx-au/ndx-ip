@@ -144,12 +144,18 @@ func TestModeZeroEnforcement(t *testing.T) {
 		requireCode(t, err, w.STALE)
 		_, err = client.Snapshot().Authorize(ids[0], ref, end)
 		requireCode(t, err, w.STALE)
-		ans, err = r.Discover(name, end+72*3600-1)
+		ans, err = r.Discover(name, end+299)
 		if err != nil || !ans.Stale {
 			t.Fatal(err)
 		}
-		_, err = r.Discover(name, end+72*3600)
+		_, err = r.Discover(name, end+300)
 		requireCode(t, err, w.STALE)
+		_, err = r.Discover(name, end+301)
+		requireCode(t, err, w.STALE)
+		badGrace := r
+		badGrace.DNSStaleGrace = 301 * time.Second
+		_, err = badGrace.Discover(name, end+1)
+		requireCode(t, err, w.POLICY)
 		custom := r
 		custom.Suffix = "test.example"
 		custom.DNSStaleGrace = time.Second

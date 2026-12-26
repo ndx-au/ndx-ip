@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# PROVIDE: ndx_netd
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="ndx_netd"
+rcvar="ndx_netd_enable"
+
+load_rc_config "$name"
+
+: "${ndx_netd_enable:=NO}"
+: "${ndx_netd_user:=_ndx_netd}"
+: "${ndx_netd_state:=/var/db/ndx-netd/state.json}"
+: "${ndx_netd_socket:=/var/run/ndx-netd/broker.sock}"
+: "${ndx_netd_uid:=}"
+: "${ndx_netd_flags:=--log-format json --log-level info}"
+
+pidfile="/var/run/${name}.pid"
+procname="/usr/local/bin/ndx-netd"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -r -f -u ${ndx_netd_user} ${procname} serve --state ${ndx_netd_state} --socket ${ndx_netd_socket} --uid ${ndx_netd_uid} ${ndx_netd_flags}"
+
+run_rc_command "$1"

@@ -5,6 +5,7 @@ package broker
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"os"
 	"reflect"
 	"testing"
@@ -38,13 +39,7 @@ func TestProtocolFixtures(t *testing.T) {
 			case *Call:
 				valid = valid && x.valid() && (x.Name == "") != (x.TargetDeviceID == "") && (tc.Kind == "call_c1") == (x.Consequence == 1)
 			case *errorResponse:
-				known := false
-				for code := w.LIMIT; code <= w.UNAVAILABLE; code++ {
-					if x.Body == code.String()+"\n" {
-						known = true
-					}
-				}
-				valid = valid && known && x.Status == 403
+				valid = valid && validErrorResponse(x.Status, x.Body)
 			}
 			if valid != tc.Valid {
 				t.Fatalf("valid=%v, want %v", valid, tc.Valid)
@@ -77,4 +72,23 @@ func TestProtocolFixtures(t *testing.T) {
 type errorResponse struct {
 	Status int    `json:"status"`
 	Body   string `json:"body"`
+}
+
+func validErrorResponse(status int, body string) bool {
+	for code := w.LIMIT; code <= w.UNAVAILABLE; code++ {
+		if body != code.String()+"\n" {
+			continue
+		}
+		switch code {
+		case w.STALE:
+			return status == http.StatusServiceUnavailable
+		case w.UNAVAILABLE:
+			return status == http.StatusServiceUnavailable || status == http.StatusBadGateway
+		case w.LIMIT:
+			return status == http.StatusRequestEntityTooLarge || status == http.StatusTooManyRequests
+		default:
+			return status == http.StatusForbidden
+		}
+	}
+	return false
 }

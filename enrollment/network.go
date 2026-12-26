@@ -27,6 +27,7 @@ import (
 type Pin struct {
 	Positions                  map[string]revocation.Position
 	OnlineMode                 w.Mode
+	Profile                    w.Profile `json:",omitempty"`
 	ViewSequence               uint64
 	Visible, Tombstones        w.IDs
 	Quarantined                bool
@@ -120,6 +121,13 @@ func (i *issuer) id(raw []byte) w.ID {
 }
 
 func Init(now uint64) (*Network, error) {
+	return InitProfile(now, w.ProfileStandard)
+}
+
+func InitProfile(now uint64, profile w.Profile) (*Network, error) {
+	if profile != w.ProfileStandard && profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile")
+	}
 	root, e := crypto.GenerateDualKeyPair()
 	if e != nil {
 		return nil, e
@@ -136,13 +144,82 @@ func Init(now uint64) (*Network, error) {
 		return nil, i.err
 	}
 	n.Root = raw
-	n.Pin = Pin{Authority: authority.Pin{Zone: zone, Root: id, Minimum: 1}, Network: randomID(), Directory: w.Digest("KEYS", dir.Public()), Manifest: 1, Generation: 1}
+	n.Pin = Pin{Authority: authority.Pin{Zone: zone, Root: id, Minimum: 1}, Profile: profile, Network: randomID(), Directory: w.Digest("KEYS", dir.Public()), Manifest: 1, Generation: 1}
 	rand.Read(n.Pin.Prefix[:])
 	n.Pin.Prefix[0] = 0xfd
 	if e := n.CreateSite("default", 0, now); e != nil {
 		return nil, e
 	}
 	return n, nil
+}
+
+func (n *Network) profile() w.Profile {
+	if n.Pin.Profile == w.ProfilePQStrict {
+		return w.ProfilePQStrict
+	}
+	return w.ProfileStandard
+}
+
+// SetProfile signs a higher-sequence NetworkManifest with the requested profile.
+// Clients whose trust pin is already locked to ProfilePQStrict reject downgrades.
+func (n *Network) SetProfile(profile w.Profile, now uint64) error {
+	if profile != w.ProfileStandard && profile != w.ProfilePQStrict {
+		return w.Fail(w.POLICY, "profile")
+	}
+	r, err := w.Parse(n.Manifest)
+	if err != nil {
+		return err
+	}
+	m, ok := r.Body.Fields.(w.NetworkManifest)
+	if !ok {
+		return invalid
+	}
+	m.Profile = profile
+	seq := r.Body.Sequence + 1
+	i := issuer{now, n.End, nil}
+	raw, id := i.sign(n.Seed, 32, seq, m)
+	if i.err != nil {
+		return i.err
+	}
+	n.Manifest = raw
+	n.Pin.Manifest = seq
+	n.Pin.ManifestID = id
+	n.Pin.Profile = profile
+	return nil
+}
+
+// AdvanceMinimum signs a higher-sequence NetworkManifest advancing the
+// root-signed compacted checkpoint floor monotonically without altering wire types.
+func (n *Network) AdvanceMinimum(minimum uint64, now uint64) error {
+	if minimum == 0 {
+		return w.Fail(w.ROLLBACK, "minimum")
+	}
+	r, err := w.Parse(n.Manifest)
+	if err != nil {
+		return err
+	}
+	m, ok := r.Body.Fields.(w.NetworkManifest)
+	if !ok {
+		return invalid
+	}
+	if minimum < uint64(m.Minimum) {
+		return w.Fail(w.ROLLBACK, "minimum")
+	}
+	m.Minimum = w.Positive(minimum)
+	seq := r.Body.Sequence + 1
+	start := min(r.Body.Start, now)
+	if start == 0 {
+		start = now
+	}
+	i := issuer{start, n.End, nil}
+	raw, id := i.sign(n.Seed, 32, seq, m)
+	if i.err != nil {
+		return i.err
+	}
+	n.Manifest = raw
+	n.Pin.Manifest = seq
+	n.Pin.ManifestID = id
+	return nil
 }
 
 func (n *Network) Backup() (crypto.Package, []crypto.Share, error) {
@@ -200,17 +277,23 @@ func (n *Network) CreateSite(label w.Token, subnet uint16, now uint64) error {
 	s.Lease, _ = i.sign(n.Seed, 6, 1, w.AuthorityLease{Cert: i.id(s.Cert), Rights: w.Rights{33}, Ceiling: ceiling})
 	sites := append(slices.Clone(n.Sites), s)
 	slices.SortFunc(sites, func(a, b Site) int { return int(a.Subnet) - int(b.Subnet) })
-	m := w.NetworkManifest{Zone: zone, Network: n.Pin.Network, Prefix: n.Pin.Prefix, Profile: 1, Minimum: 1, Directory: dir.Public()}
+	m := w.NetworkManifest{Zone: zone, Network: n.Pin.Network, Prefix: n.Pin.Prefix, Profile: n.profile(), Minimum: 1, Directory: dir.Public()}
 	for _, v := range sites {
 		m.Sites = append(m.Sites, w.Site{Subnet: v.Subnet, Label: v.Label, Cert: i.id(v.Cert)})
 	}
-	raw, _ := i.sign(n.Seed, 32, uint64(len(sites)), m)
+	seq := uint64(len(sites))
+	if n.Manifest != nil {
+		if prev, err := w.Parse(n.Manifest); err == nil && prev.Body.Sequence >= seq {
+			seq = prev.Body.Sequence + 1
+		}
+	}
+	raw, _ := i.sign(n.Seed, 32, seq, m)
 	if i.err != nil {
 		return i.err
 	}
 	n.Manifest = raw
 	n.Sites = sites
-	n.Pin.Manifest = uint64(len(sites))
+	n.Pin.Manifest = seq
 	n.Pin.ManifestID = i.id(raw)
 	return nil
 }

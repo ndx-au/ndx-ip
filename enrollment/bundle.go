@@ -28,6 +28,7 @@ type evidence struct {
 	byKind   map[w.Kind][]w.ID
 	routes   map[w.ID]w.Routes
 	visible  map[w.ID]w.IDs
+	sites    w.IDs
 }
 
 func readEvidence(raws [][]byte, pin Pin, now uint64) (*evidence, error) {
@@ -71,7 +72,16 @@ func readMode(raws [][]byte, pin Pin, now uint64, mode w.Mode) (*evidence, error
 		return nil, err
 	}
 	m := r.Body.Fields.(w.NetworkManifest)
-	if m.Mode != mode || m.Profile != 1 || m.Zone != pin.Authority.Zone || m.Network != pin.Network || m.Prefix != pin.Prefix || m.Prefix[0] != 0xfd || w.Digest("KEYS", m.Directory) != pin.Directory || r.Body.Sequence < pin.Manifest || mode == 0 && len(m.Relays) != 0 {
+	if pin.Profile != 0 && pin.Profile != w.ProfileStandard && pin.Profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile")
+	}
+	if m.Profile != w.ProfileStandard && m.Profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile")
+	}
+	if pin.Profile == w.ProfilePQStrict && m.Profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile downgrade")
+	}
+	if m.Mode != mode || m.Zone != pin.Authority.Zone || m.Network != pin.Network || m.Prefix != pin.Prefix || m.Prefix[0] != 0xfd || w.Digest("KEYS", m.Directory) != pin.Directory || r.Body.Sequence < pin.Manifest || mode == 0 && len(m.Relays) != 0 {
 		return nil, invalid
 	}
 	if r.Body.Sequence == pin.Manifest && pin.ManifestID != (w.ID{}) && r.Body.ID() != pin.ManifestID {
@@ -118,6 +128,7 @@ func (e *evidence) verifyObjects(now uint64) error {
 			}
 			paths[s.Subnet] = p
 			siteIDs[s.Subnet] = w.IDs{id, s.Cert, p.Cert.Operator}
+			e.sites = append(e.sites, siteIDs[s.Subnet]...)
 			for _, x := range siteIDs[s.Subnet] {
 				used[x] = true
 			}
@@ -529,13 +540,14 @@ func verify(pin *Pin, data []byte, now uint64, out *map[w.ID]w.Record) error {
 		}
 		delete(e.routes, v.Viewer)
 	}
-	if err = e.restrictions(*pin, cp, now); err != nil {
+	if err = e.restrictions(*pin, cp, now, false); err != nil {
 		return err
 	}
 	if err = e.continuity(pin, now); err != nil {
 		return err
 	}
 	pin.ManifestID = b.Manifest
+	pin.Profile = e.manifest.Profile
 	pin.Floors = c.Floors
 	pin.Denied = c.Denied
 	pin.VerifiedAt = now
@@ -551,16 +563,13 @@ func verify(pin *Pin, data []byte, now uint64, out *map[w.ID]w.Record) error {
 }
 
 // Merge signed restrictions only after verifying the entire proposed graph.
-func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
+func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64, compacted bool) error {
 	state := revocation.New(pin.Authority.Zone)
 	for _, id := range pin.Denied {
 		state.Denied[id] = true
 	}
 	for _, f := range pin.Floors {
 		state.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
-	}
-	if e.manifest.Mode != 0 && cp.Body.Sequence > 1 && pin.Checkpoint == (w.ID{}) {
-		state.Checkpoint = revocation.Position{Sequence: cp.Body.Sequence - 1, ID: w.ID(cp.Body.Fields.(w.AuthorityCheckpoint).Previous)}
 	}
 	if pin.Checkpoint != (w.ID{}) {
 		seq := pin.Generation
@@ -577,8 +586,14 @@ func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
 			return err
 		}
 	}
-	if err := state.Apply(e.root, cp, now); err != nil {
-		return err
+	if compacted {
+		if err := state.ApplyCompacted(e.root, cp, uint64(e.manifest.Minimum), now); err != nil {
+			return err
+		}
+	} else {
+		if err := state.Apply(e.root, cp, now); err != nil {
+			return err
+		}
 	}
 	for id, r := range e.records {
 		if r.Body.Kind == 10 && e.manifest.Mode != 0 {

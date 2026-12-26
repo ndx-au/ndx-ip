@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ndx-broker"
+version = "0.1.0"
+description = "Thin zero-dependency Python client SDK for the ndx-netd /broker/v1/ Unix socket IPC and PNX1 framing."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ndx_broker*"]

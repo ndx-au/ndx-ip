@@ -24,8 +24,15 @@ type Zone struct {
 
 var regression = w.Fail(w.ROLLBACK, "directory history")
 
-func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
-	if p.Quarantined || (p.OnlineMode != 1 && p.OnlineMode != 2) || now < p.VerifiedAt {
+func online(raw [][]byte, pin *Pin, now uint64) (*Zone, error) {
+	if pin == nil {
+		return nil, invalid
+	}
+	if pin.Quarantined {
+		return nil, w.Fail(w.EQUIVOCATION, "quarantined signer")
+	}
+	p := *pin
+	if (p.OnlineMode != 1 && p.OnlineMode != 2) || now < p.VerifiedAt {
 		return nil, invalid
 	}
 	e, err := readMode(raw, p, now, p.OnlineMode)
@@ -35,56 +42,119 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 	if len(e.byKind[11]) == 0 || len(e.byKind[43]) != 0 {
 		return nil, invalid
 	}
-	// A fresh scoped checkpoint carries the root-signed checkpoint chain.
-	// Replay historical restrictions, never historical service authority.
+	// A fresh scoped checkpoint carries the root-signed checkpoint chain
+	// anchored at generation 1, a root-signed compacted epoch (NetworkManifest.Minimum),
+	// or a pinned warm checkpoint. Replay historical restrictions, never historical service authority.
 	chain := e.byKind[11]
+	slices.SortFunc(chain, func(a, b w.ID) int { return cmp.Compare(e.records[a].Body.Sequence, e.records[b].Body.Sequence) })
+	epoch := uint64(e.manifest.Minimum)
 	if len(chain) > 1 {
-		if len(e.byKind[42]) != 1 || len(e.byKind[40]) != 1 {
+		hasView := len(e.byKind[40])+len(e.byKind[41])+len(e.byKind[42]) > 0
+		if hasView && (len(e.byKind[42]) != 1 || len(e.byKind[40]) != 1 || len(e.byKind[41]) != 0) {
 			return nil, invalid
 		}
-		slices.SortFunc(chain, func(a, b w.ID) int { return cmp.Compare(e.records[a].Body.Sequence, e.records[b].Body.Sequence) })
+	}
+	cid := chain[len(chain)-1]
+	cp := e.records[cid]
+	c := cp.Body.Fields.(w.AuthorityCheckpoint)
+	gen := cp.Body.Sequence
+	firstSeq := e.records[chain[0]].Body.Sequence
+	if gen < p.Generation || gen < epoch {
+		return nil, regression
+	}
+	if p.Checkpoint != (w.ID{}) && gen == p.Generation && cid != p.Checkpoint {
+		if err = e.root.Verify(cp, now); err != nil {
+			return nil, err
+		}
+		return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
+	}
+	if cp.Body.ValidAt(now) != nil {
+		return nil, invalid
+	}
+	if (gen == 1) != (c.Previous == w.Optional{}) {
+		return nil, regression
+	}
+
+	compactedFinal := false
+	prior := p
+	switch {
+	case p.Checkpoint != (w.ID{}) && gen == p.Generation:
+		// Same-generation renewal: only the current checkpoint may be present.
+		if len(chain) != 1 {
+			return nil, regression
+		}
+		prior.Checkpoint = w.ID(c.Previous)
+		prior.Generation = gen - 1
+	case len(chain) == 1:
+		switch {
+		case p.Checkpoint != (w.ID{}) && gen == p.Generation+1:
+			// Direct +1 step from pinned checkpoint (must link Previous == p.Checkpoint).
+		case gen == 1 && p.Checkpoint == (w.ID{}):
+			// Initial generation 1 cold start.
+		case epoch > 1 && gen == epoch && (p.Checkpoint == (w.ID{}) || p.Generation < epoch):
+			// O(1) single-checkpoint compacted epoch anchor.
+			compactedFinal = true
+		default:
+			return nil, regression
+		}
+	default:
+		// Multi-checkpoint tail [firstSeq .. gen]: verify anchor and contiguous links.
 		history := revocation.New(p.Authority.Zone)
-		for _, id := range chain {
+		useCompactedStart := false
+		switch {
+		case p.Checkpoint != (w.ID{}) && firstSeq == p.Generation+1:
+			// Warm reconnect tail (p.Generation .. gen] linking directly from p.Checkpoint.
+			for _, id := range p.Denied {
+				history.Denied[id] = true
+			}
+			for _, f := range p.Floors {
+				history.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
+			}
+			history.Checkpoint = revocation.Position{Sequence: p.Generation, ID: p.Checkpoint}
+		case epoch > 1 && firstSeq == epoch:
+			// Compacted epoch tail [epoch .. gen].
+			if p.Checkpoint != (w.ID{}) && p.Generation < epoch {
+				for _, id := range p.Denied {
+					history.Denied[id] = true
+				}
+				for _, f := range p.Floors {
+					history.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
+				}
+				history.Checkpoint = revocation.Position{Sequence: p.Generation, ID: p.Checkpoint}
+			}
+			useCompactedStart = true
+		case firstSeq == 1:
+			// Full uncompacted chain [1 .. gen].
+		default:
+			return nil, regression
+		}
+		for i, id := range chain {
 			r := e.records[id]
-			if err := history.Apply(e.root, r, min(now, r.Body.End-1)); err != nil {
-				return nil, err
+			at := min(now, r.Body.End-1)
+			if i == len(chain)-1 {
+				at = now
+			}
+			if i == 0 && useCompactedStart {
+				if err := history.ApplyCompacted(e.root, r, epoch, at); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := history.Apply(e.root, r, at); err != nil {
+					return nil, err
+				}
 			}
 			if r.Body.Sequence == p.Generation && p.Checkpoint != (w.ID{}) && id != p.Checkpoint {
-				return nil, regression
+				return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
 			}
 		}
 		for _, id := range chain[:len(chain)-1] {
 			delete(e.records, id)
 		}
 		e.byKind[11] = chain[len(chain)-1:]
-	}
-	cid := e.byKind[11][0]
-	cp := e.records[cid]
-	c := cp.Body.Fields.(w.AuthorityCheckpoint)
-	gen := cp.Body.Sequence
-	if gen < p.Generation {
-		return nil, regression
-	}
-	if cp.Body.ValidAt(now) != nil {
-		return nil, invalid
-	}
-	if gen > 1 && (p.Checkpoint == (w.ID{}) || gen > p.Generation+1) {
-		if uint64(len(chain)) != gen {
-			return nil, regression
-		}
-		p.Checkpoint = chain[len(chain)-2]
-		p.Generation = gen - 1
-	}
-	if gen < max(p.Generation, uint64(e.manifest.Minimum)) || (gen == 1) != (c.Previous == w.Optional{}) || (p.Checkpoint != (w.ID{}) && (gen > p.Generation+1 || gen == p.Generation && cid != p.Checkpoint)) {
-		return nil, regression
-	}
-	// Recheck coverage even for a renewal at an already accepted position.
-	prior := p
-	if prior.Checkpoint == cid {
-		prior.Checkpoint = w.ID(c.Previous)
+		prior.Checkpoint = chain[len(chain)-2]
 		prior.Generation = gen - 1
 	}
-	if err = e.restrictions(prior, cp, now); err != nil {
+	if err = e.restrictions(prior, cp, now, compactedFinal); err != nil {
 		return nil, err
 	}
 	tombs := e.byKind[10]
@@ -116,10 +186,14 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 	}
 	p.Conflicts = maps.Clone(p.Conflicts)
 	if err = e.continuity(&p, now); err != nil {
+		if p.Conflicts != nil {
+			pin.Conflicts = p.Conflicts
+		}
 		return nil, err
 	}
 	p.ManifestID = e.byKind[32][0]
 	p.Manifest = e.records[p.ManifestID].Body.Sequence
+	p.Profile = e.manifest.Profile
 	p.Generation, p.Checkpoint, p.VerifiedAt = gen, cid, now
 	p.Floors, p.Denied, p.Tombstones = c.Floors, c.Denied, tombs
 	p.Last = cid
@@ -129,7 +203,7 @@ func online(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 // VerifyZone validates a complete replacement, including all archival
 // tombstones. New submissions always advance the signed authority checkpoint.
 func VerifyZone(raw [][]byte, p Pin, now uint64) (*Zone, error) {
-	z, err := online(raw, p, now)
+	z, err := online(raw, &p, now)
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +218,12 @@ func VerifyZone(raw [][]byte, p Pin, now uint64) (*Zone, error) {
 func (z *Zone) view(dev w.ID) (w.PeerView, error) {
 	rows, ok := z.graph.routes[dev]
 	if !ok {
+		if slices.Contains(z.Pin.Denied, dev) {
+			ids := append(slices.Clone(z.graph.sites), z.graph.byKind[32][0], z.Pin.Checkpoint)
+			ids = append(ids, z.graph.byKind[10]...)
+			ids = slices.Compact(sorted(ids))
+			return w.PeerView{Network: z.Pin.Network, Viewer: dev, Generation: w.Positive(z.Pin.Generation), Checkpoint: z.Pin.Checkpoint, Objects: ids}, nil
+		}
 		return w.PeerView{}, w.Fail(w.DENIED, "unknown viewer")
 	}
 	ids := sorted(append(slices.Clone(z.graph.visible[dev]), z.Pin.Checkpoint))
@@ -165,6 +245,7 @@ type Cursor struct {
 	Viewer, State w.ID
 	Generation    uint64
 	Objects       w.IDs
+	ViewSequence  uint64
 }
 
 // Mapping is short-lived local provisioning from an authenticated relay
@@ -230,7 +311,7 @@ func (z *Zone) Publish(key crypto.KeyPair, dev w.ID, now uint64, prev Cursor, ma
 		return r.Body.ID(), err
 	}
 	gen := z.Pin.Generation
-	next := Cursor{dev, prev.State, gen, v.Objects}
+	next := Cursor{Viewer: dev, State: prev.State, Generation: gen, Objects: v.Objects, ViewSequence: prev.ViewSequence}
 	if prev.Generation == 0 {
 		next.State, err = sign(42, gen, w.ZoneCheckpoint{Network: v.Network, Previous: w.Optional(z.previous), Checkpoint: v.Checkpoint, Live: v.Objects})
 	} else if prev.Generation != gen {
@@ -239,13 +320,21 @@ func (z *Zone) Publish(key crypto.KeyPair, dev w.ID, now uint64, prev Cursor, ma
 	if err != nil {
 		return nil, prev, err
 	}
-	_, err = sign(40, now+gen, v)
+	viewSeq := now + gen
+	if viewSeq <= prev.ViewSequence {
+		viewSeq = prev.ViewSequence + 1
+	}
+	_, err = sign(40, viewSeq, v)
+	next.ViewSequence = viewSeq
 	return out, next, err
 }
 
 // VerifyView authenticates the staged transfer before advancing any floors.
 func VerifyView(pin *Pin, raw [][]byte, dev w.ID, now uint64) (map[w.ID]w.Record, error) {
-	z, err := online(raw, *pin, now)
+	if pin == nil {
+		return nil, invalid
+	}
+	z, err := online(raw, pin, now)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +375,8 @@ func VerifyView(pin *Pin, raw [][]byte, dev w.ID, now uint64) (map[w.ID]w.Record
 			}
 			switch a := x.(type) {
 			case w.ZoneCheckpoint:
-				if (p.Generation == 1) != (a.Previous == w.Optional{}) || a.Network != v.Network || a.Checkpoint != v.Checkpoint || !slices.Equal(a.Live, v.Objects) {
+				compactedOrigin := uint64(e.manifest.Minimum) > 1 && p.Generation == uint64(e.manifest.Minimum)
+				if ((p.Generation == 1) != (a.Previous == w.Optional{}) && !(compactedOrigin && a.Previous == w.Optional{})) || a.Network != v.Network || a.Checkpoint != v.Checkpoint || !slices.Equal(a.Live, v.Objects) {
 					return nil, invalid
 				}
 				p.Snapshot = id
@@ -312,6 +402,36 @@ func VerifyView(pin *Pin, raw [][]byte, dev w.ID, now uint64) (map[w.ID]w.Record
 
 // Authority returns a copy of the current root checkpoint for cold sync.
 func (z *Zone) Authority() ([]byte, error) { return z.graph.records[z.Pin.Checkpoint].Marshal() }
+
+// ManifestMinimum returns the root-signed compacted checkpoint floor from the
+// committed NetworkManifest (always >= 1).
+func (z *Zone) ManifestMinimum() uint64 {
+	if z == nil || z.graph == nil || z.graph.manifest.Minimum == 0 {
+		return 1
+	}
+	return uint64(z.graph.manifest.Minimum)
+}
+
+// Viewers derives the active viewer TLS SPKI -> Device ID mapping from verified
+// IPNodeRecords in the committed zone, excluding denied devices.
+func (z *Zone) Viewers() map[[32]byte]w.ID {
+	out := map[[32]byte]w.ID{}
+	if z == nil || z.graph == nil {
+		return out
+	}
+	for _, id := range z.graph.byKind[33] {
+		rec, ok := z.graph.records[id]
+		if !ok {
+			continue
+		}
+		node, ok := rec.Body.Fields.(w.IPNodeRecord)
+		if !ok || node.TLS == (w.ID{}) || slices.Contains(z.Pin.Denied, node.Device) {
+			continue
+		}
+		out[[32]byte(node.TLS)] = node.Device
+	}
+	return out
+}
 
 // Checkpoint signs the full zone for the durable archive, never for viewers.
 func (z *Zone) Checkpoint(key crypto.KeyPair, previous w.ID) ([]byte, w.ID, error) {

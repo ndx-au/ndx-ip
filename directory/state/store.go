@@ -10,6 +10,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -33,6 +36,7 @@ type Store struct {
 	key      crypto.KeyPair
 	pin      enrollment.Pin
 	zone     *enrollment.Zone
+	viewers  map[[32]byte]w.ID
 	head     [32]byte
 	sealKey  []byte
 	mappings []enrollment.Mapping
@@ -46,7 +50,7 @@ func index(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
 
 // Open verifies the last transition at commit time, replaying legacy archives
 // once. Publication always checks current validity again.
-func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollment.Mapping) (*Store, error) {
+func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollment.Mapping) (store *Store, err error) {
 	if w.Digest("KEYS", key.Public()) != p.Directory || p.OnlineMode < 1 || p.OnlineMode > 2 {
 		return nil, invalid
 	}
@@ -62,7 +66,14 @@ func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollm
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{sealKey: sealKey, mappings: slices.Clone(mappings), db: db, key: key, pin: p, changed: make(chan struct{})}
+	defer func() {
+		if recover() != nil {
+			_ = db.Close()
+			store = nil
+			err = invalid
+		}
+	}()
+	s := &Store{sealKey: sealKey, mappings: slices.Clone(mappings), db: db, key: key, pin: p, viewers: map[[32]byte]w.ID{}, changed: make(chan struct{})}
 	err = db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(archive)
 		if err != nil {
@@ -79,6 +90,9 @@ func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollm
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	if s.zone != nil {
+		s.viewers = s.zone.Viewers()
 	}
 	return s, nil
 }
@@ -172,7 +186,7 @@ func (s *Store) loadTip(tx *bolt.Tx) error {
 	if len(entry) < proofOffset || sha256.Sum256(entry) != r.Head {
 		return invalid
 	}
-	if r.Pin.Generation > 1 {
+	if r.Prior.Checkpoint != (w.ID{}) {
 		s.zone = &enrollment.Zone{Pin: r.Prior}
 	}
 	var m Mutation
@@ -240,9 +254,14 @@ func (s *Store) replay(tx *bolt.Tx, migrate bool) error {
 }
 
 // VerifyArchive independently replays all archived generations and checks the live tip.
-func (s *Store) VerifyArchive() error {
+func (s *Store) VerifyArchive() (err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	defer func() {
+		if recover() != nil {
+			err = invalid
+		}
+	}()
 	return s.db.View(func(tx *bolt.Tx) error {
 		if s.zone == nil {
 			k, _ := tx.Bucket(archive).Cursor().Last()
@@ -267,6 +286,49 @@ func (s *Store) VerifyArchive() error {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Backup writes a consistent read-only bbolt snapshot to dstPath with 0600
+// permissions via an atomic temp-file and rename in the destination directory.
+func (s *Store) Backup(dstPath string) error {
+	if dstPath == "" {
+		return invalid
+	}
+	dir := filepath.Dir(dstPath)
+	tmp, err := os.CreateTemp(dir, ".ndx-ipd-backup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	s.mu.RLock()
+	err = s.db.View(func(tx *bolt.Tx) error {
+		return tx.CopyFile(tmpPath, 0600)
+	})
+	s.mu.RUnlock()
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
 func (s *Store) Generation() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -274,6 +336,71 @@ func (s *Store) Generation() uint64 {
 		return 0
 	}
 	return s.zone.Pin.Generation
+}
+
+// Viewer resolves an active, non-denied viewer device ID by its verified
+// IPNodeRecord TLS SPKI digest.
+func (s *Store) Viewer(spki [32]byte) (w.ID, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dev, ok := s.viewers[spki]
+	return dev, ok
+}
+
+// Viewers returns a snapshot of active verified viewer SPKI -> Device mappings.
+func (s *Store) Viewers() map[[32]byte]w.ID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.viewers) == 0 {
+		return map[[32]byte]w.ID{}
+	}
+	return maps.Clone(s.viewers)
+}
+
+// Denied reports whether dev is permanently denied in the current committed zone.
+func (s *Store) Denied(dev w.ID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.zone != nil && slices.Contains(s.zone.Pin.Denied, dev)
+}
+
+// ValidateMappings checks that every relay handle mapping has non-zero identity,
+// relay server, handle nonce, and expiry timestamp.
+func ValidateMappings(mappings []enrollment.Mapping) error {
+	for _, m := range mappings {
+		if m.Viewer == (w.ID{}) || m.Handle.Device == (w.ID{}) || m.Handle.Server == (w.ID{}) || m.Handle.Value == (w.Nonce{}) || m.Expires == 0 {
+			return invalid
+		}
+	}
+	return nil
+}
+
+// Mappings returns a copy of the currently active short-lived relay handle mappings.
+func (s *Store) Mappings() []enrollment.Mapping {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.mappings)
+}
+
+// SetMappings validates, prunes expired entries, atomically replaces active
+// short-lived relay handle mappings, and wakes /v3/stream subscribers without
+// advancing signed directory Generation.
+func (s *Store) SetMappings(mappings []enrollment.Mapping, now uint64) error {
+	if err := ValidateMappings(mappings); err != nil {
+		return err
+	}
+	active := make([]enrollment.Mapping, 0, len(mappings))
+	for _, m := range mappings {
+		if m.Expires > now {
+			active = append(active, m)
+		}
+	}
+	s.mu.Lock()
+	s.mappings = active
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+	return nil
 }
 
 // Rollbacks must restore historical names and services for surviving nodes.
@@ -362,7 +489,11 @@ func (s *Store) validate(b *bolt.Bucket, m Mutation) (*enrollment.Zone, []byte, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if z.Pin.Generation != gen+1 {
+	if gen == 0 {
+		if z.Pin.Generation != 1 && !(z.ManifestMinimum() > 1 && z.Pin.Generation == z.ManifestMinimum()) {
+			return nil, nil, w.Fail(w.ROLLBACK, "checkpoint sequence")
+		}
+	} else if z.Pin.Generation != gen+1 {
 		return nil, nil, w.Fail(w.ROLLBACK, "checkpoint sequence")
 	}
 	cp, id, err := z.Checkpoint(s.key, p.Snapshot)
@@ -405,6 +536,7 @@ func (s *Store) Apply(m Mutation) (rejected, storage error) {
 	if storage == nil && rejected == nil {
 		s.head = head
 		s.zone = z
+		s.viewers = z.Viewers()
 		close(s.changed)
 		s.changed = make(chan struct{})
 	}
@@ -418,7 +550,7 @@ func (s *Store) Commit(m Mutation) error {
 
 func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]byte, enrollment.Cursor, <-chan struct{}, error) {
 	s.mu.RLock()
-	z, changed, head := s.zone, s.changed, s.head
+	z, changed, head, mappings := s.zone, s.changed, s.head, slices.Clone(s.mappings)
 	s.mu.RUnlock()
 	if z == nil || z.Pin.Generation < minimum {
 		return nil, c, changed, w.Fail(w.ROLLBACK, "generation floor")
@@ -429,16 +561,24 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 	if c.Generation != 0 && c.Generation+1 < z.Pin.Generation {
 		c = enrollment.Cursor{}
 	}
-	raw, next, err := z.Publish(s.key, dev, now, c, s.mappings...)
-	if err == nil && c.Generation == 0 && z.Pin.Generation > 1 {
-		if z.Pin.Generation > 4096 {
+	raw, next, err := z.Publish(s.key, dev, now, c, mappings...)
+	if err == nil && c.Generation == 0 && z.Pin.Generation >= 1 {
+		start := max(uint64(1), z.ManifestMinimum())
+		if start > z.Pin.Generation {
+			return nil, c, changed, w.Fail(w.ROLLBACK, "compaction floor")
+		}
+		tailLen := z.Pin.Generation - start
+		if tailLen > 4096 {
 			return nil, c, changed, w.Fail(w.LIMIT, "history")
 		}
-		prefix := make([][]byte, z.Pin.Generation-1)
+		var prefix [][]byte
+		if tailLen > 0 {
+			prefix = make([][]byte, tailLen)
+		}
 		err = s.db.View(func(tx *bolt.Tx) error {
 			proofs := tx.Bucket(tip).Bucket(history)
 			size := 0
-			for i := z.Pin.Generation; i > 0; i-- {
+			for i := z.Pin.Generation; i >= start; i-- {
 				entry := proofs.Get(index(i))
 				if len(entry) < proofOffset || sha256.Sum256(entry) != head {
 					return invalid
@@ -449,7 +589,7 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 					if size > enrollment.MaxBundle {
 						return w.Fail(w.LIMIT, "history")
 					}
-					prefix[i-1] = bytes.Clone(entry[proofOffset:])
+					prefix[i-start] = bytes.Clone(entry[proofOffset:])
 				}
 			}
 			return nil
@@ -457,7 +597,9 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 		if err != nil {
 			return nil, c, changed, err
 		}
-		raw = append(prefix, raw...)
+		if len(prefix) > 0 {
+			raw = append(prefix, raw...)
+		}
 	}
 	size := 0
 	for _, b := range raw {

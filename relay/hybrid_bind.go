@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	w "github.com/ndx-au/ndx-ip/core/wire"
@@ -22,20 +23,57 @@ type PeerPath struct {
 	Direct  string
 }
 type path struct {
-	cfg             PeerPath
-	direct          conn.Endpoint
-	progress, probe time.Time
+	cfg                     PeerPath
+	direct                  conn.Endpoint
+	directGen               uint64
+	progress, probe, failed time.Time
+	probeDefer              time.Time
+	directRx, relayYield    time.Time
+	wake                    chan struct{}
 }
+
+const (
+	directProbeAckDefer    = 200 * time.Millisecond
+	directProbeRelayYield  = 10 * time.Millisecond
+	directProbeYieldWindow = 500 * time.Millisecond
+	directSmallTransport   = 112
+)
+
+func isSmallTransport(buf []byte) bool {
+	return len(buf) >= 4 && len(buf) <= directSmallTransport && binary.LittleEndian.Uint32(buf) == 4
+}
+
 type HybridBind struct {
-	mu     sync.Mutex
-	Client *Client
-	Direct conn.Bind
-	peers  map[netip.AddrPort]*path
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu            sync.Mutex
+	Client        *Client
+	Direct        conn.Bind
+	peers         map[netip.AddrPort]*path
+	cancel        context.CancelFunc
+	done          chan struct{}
+	directRxCount atomic.Uint64
 }
 
 var _ conn.Bind = (*HybridBind)(nil)
+
+func validatePeerPath(p PeerPath, direct conn.Bind) (conn.Endpoint, error) {
+	if !p.Address.IsValid() || !p.Address.Addr().Is6() || p.Address.Addr().Is4In6() || p.Address.Addr().Zone() != "" || p.Address.Port() == 0 || p.Handle == (w.Nonce{}) {
+		return nil, denied
+	}
+	if p.Direct == "" {
+		return nil, nil
+	}
+	if direct == nil {
+		return nil, denied
+	}
+	if ap, err := netip.ParseAddrPort(p.Direct); err == nil && (ap.Port() == 0 || ap.Addr().Zone() != "") {
+		return nil, denied
+	}
+	ep, err := direct.ParseEndpoint(p.Direct)
+	if err != nil {
+		return nil, err
+	}
+	return ep, nil
+}
 
 // NewDefaultHybridBind uses the platform UDP bind only when direct paths are enabled.
 func NewDefaultHybridBind(client *Client, directUDP bool, peers []PeerPath) (*HybridBind, error) {
@@ -49,23 +87,111 @@ func NewDefaultHybridBind(client *Client, directUDP bool, peers []PeerPath) (*Hy
 func NewHybridBind(client *Client, direct conn.Bind, peers []PeerPath) (*HybridBind, error) {
 	b := &HybridBind{Client: client, Direct: direct, peers: map[netip.AddrPort]*path{}}
 	for _, p := range peers {
-		if !p.Address.IsValid() || !p.Address.Addr().Is6() || p.Address.Port() == 0 || p.Handle == (w.Nonce{}) || b.peers[p.Address] != nil {
+		if b.peers[p.Address] != nil {
 			return nil, denied
 		}
-		entry := &path{cfg: p}
-		if p.Direct != "" {
-			if direct == nil {
-				return nil, denied
-			}
-			ep, e := direct.ParseEndpoint(p.Direct)
-			if e != nil {
-				return nil, e
-			}
-			entry.direct = ep
+		ep, err := validatePeerPath(p, direct)
+		if err != nil {
+			return nil, err
 		}
-		b.peers[p.Address] = entry
+		b.peers[p.Address] = &path{cfg: p, direct: ep}
 	}
 	return b, nil
+}
+
+// UpsertPeer inserts a new peer or updates an existing peer's relay handle
+// and/or direct endpoint at runtime without disrupting unrelated peers.
+func (b *HybridBind) UpsertPeer(p PeerPath) error {
+	ep, err := validatePeerPath(p, b.Direct)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cur, ok := b.peers[p.Address]; ok {
+		cur.cfg.Handle = p.Handle
+		if cur.cfg.Direct != p.Direct {
+			cur.cfg.Direct = p.Direct
+			cur.direct = ep
+			cur.directGen++
+			cur.progress = time.Time{}
+			cur.probe = time.Time{}
+			cur.probeDefer = time.Time{}
+			cur.directRx = time.Time{}
+			cur.relayYield = time.Time{}
+			cur.failed = time.Now()
+			if cur.wake != nil {
+				close(cur.wake)
+				cur.wake = nil
+			}
+		}
+		return nil
+	}
+	entry := &path{cfg: p, direct: ep}
+	if b.cancel != nil && ep != nil {
+		entry.progress = time.Now()
+	}
+	b.peers[p.Address] = entry
+	return nil
+}
+
+// UpdateDirect updates an existing peer's optional direct UDP endpoint at
+// runtime while keeping WSS active until WireGuard confirms the new direct path.
+func (b *HybridBind) UpdateDirect(peer netip.AddrPort, direct string) error {
+	var ep conn.Endpoint
+	if direct != "" {
+		if b.Direct == nil {
+			return denied
+		}
+		if ap, err := netip.ParseAddrPort(direct); err == nil && (ap.Port() == 0 || ap.Addr().Zone() != "") {
+			return denied
+		}
+		var err error
+		ep, err = b.Direct.ParseEndpoint(direct)
+		if err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.peers[peer]
+	if cur == nil {
+		return denied
+	}
+	if cur.cfg.Direct == direct {
+		return nil
+	}
+	cur.cfg.Direct = direct
+	cur.direct = ep
+	cur.directGen++
+	cur.progress = time.Time{}
+	cur.probe = time.Time{}
+	cur.probeDefer = time.Time{}
+	cur.directRx = time.Time{}
+	cur.relayYield = time.Time{}
+	cur.failed = time.Now()
+	if cur.wake != nil {
+		close(cur.wake)
+		cur.wake = nil
+	}
+	return nil
+}
+
+// RemovePeer removes a departed or revoked peer and wakes any pending relay
+// yield waiter without affecting remaining peers.
+func (b *HybridBind) RemovePeer(peer netip.AddrPort) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.peers[peer]
+	if !ok {
+		return false
+	}
+	delete(b.peers, peer)
+	if p.wake != nil {
+		close(p.wake)
+		p.wake = nil
+	}
+	return true
 }
 
 // UpdateHandle is called only with authenticated scoped directory information.
@@ -87,6 +213,11 @@ func (b *HybridBind) ConfirmDirect(peer netip.AddrPort) {
 	defer b.mu.Unlock()
 	if p := b.peers[peer]; p != nil {
 		p.progress = time.Now()
+		p.probeDefer = time.Time{}
+		if p.wake != nil {
+			close(p.wake)
+			p.wake = nil
+		}
 	}
 }
 func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -107,28 +238,65 @@ func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	for i, receive := range fns {
 		fns[i] = func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 			n, err := receive(bufs, sizes, eps)
+			if n <= 0 {
+				return n, err
+			}
+			now := time.Now()
 			b.mu.Lock()
-			defer b.mu.Unlock()
 			for j := 0; j < n; j++ {
+				b.directRxCount.Add(1)
+				rawEp := eps[j]
+				if rawEp == nil {
+					sizes[j] = 0
+					continue
+				}
 				matched := false
+				rawDst := rawEp.DstToString()
 				for a, p := range b.peers {
-					if p.direct != nil && eps[j] != nil && eps[j].DstToString() == p.direct.DstToString() {
-						eps[j] = &endpoint{AddrPort: a, observed: time.Now()}
+					if p.direct != nil && rawDst == p.direct.DstToString() {
+						eps[j] = &endpoint{AddrPort: a, observed: now, directSrc: rawEp, directGen: p.directGen}
+						p.directRx = now
 						matched = true
 						break
+					}
+				}
+				if !matched {
+					// Support safe NAT port-rebind discovery: if exactly one
+					// direct-configured peer shares the observed source IP,
+					// pass the candidate source to WireGuard without mutating
+					// p.direct, p.progress, or p.directRx until WireGuard
+					// cryptographically authenticates the peer and responds
+					// with a type 2 or type 4 packet.
+					var candAddr netip.AddrPort
+					var candGen uint64
+					candCount := 0
+					rawIP := rawEp.DstIP()
+					if rawIP.IsValid() {
+						for a, p := range b.peers {
+							if p.direct != nil && p.direct.DstIP() == rawIP {
+								candAddr = a
+								candGen = p.directGen
+								candCount++
+							}
+						}
+					}
+					if candCount == 1 {
+						eps[j] = &endpoint{AddrPort: candAddr, observed: now, directSrc: rawEp, directGen: candGen}
+						matched = true
 					}
 				}
 				if !matched {
 					sizes[j] = 0
 				}
 			}
+			b.mu.Unlock()
 			return n, err
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	b.cancel = cancel
 	b.done = make(chan struct{})
 	done := b.done
@@ -140,18 +308,43 @@ func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		if e != nil {
 			return 0, net.ErrClosed
 		}
+		var yieldFor time.Duration
+		var wake chan struct{}
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		for a, peer := range b.peers {
 			if peer.cfg.Handle == h {
 				if len(p) > len(bufs[0]) {
+					b.mu.Unlock()
 					return 0, denied
 				}
 				sizes[0] = copy(bufs[0], p)
 				eps[0] = &endpoint{AddrPort: a}
+				now := time.Now()
+				if peer.direct != nil && now.Sub(peer.progress) >= 5*time.Second && !peer.directRx.IsZero() {
+					age := now.Sub(peer.directRx)
+					if age < directProbeRelayYield && (peer.relayYield.IsZero() || now.Sub(peer.relayYield) >= directProbeYieldWindow) {
+						peer.relayYield = now
+						yieldFor = directProbeRelayYield - age
+						if peer.wake == nil {
+							peer.wake = make(chan struct{})
+						}
+						wake = peer.wake
+					}
+				}
+				b.mu.Unlock()
+				if yieldFor > 0 {
+					timer := time.NewTimer(yieldFor)
+					select {
+					case <-ctx.Done():
+					case <-wake:
+					case <-timer.C:
+					}
+					timer.Stop()
+				}
 				return 1, nil
 			}
 		}
+		b.mu.Unlock()
 		return 0, nil
 	}
 	// A watcher makes all pending reads terminate when Close cancels the bind.
@@ -214,24 +407,54 @@ func (b *HybridBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		b.mu.Unlock()
 		return net.ErrClosed
 	}
+	now := time.Now()
 	// WireGuard uses a received endpoint for a handshake response or
 	// encrypted transport send only after authenticating and adopting it.
-	// Cookie responses (type 3) do not establish authenticated progress.
-	if !e.observed.IsZero() {
+	// Cookie responses (type 3) never confirm progress or adopt a candidate
+	// direct endpoint.
+	if !e.observed.IsZero() && e.observed.After(p.failed) && e.directGen == p.directGen {
 		for _, buf := range bufs {
 			if len(buf) >= 4 {
 				typ := binary.LittleEndian.Uint32(buf)
-				if (typ == 2 || typ == 4) && e.observed.After(p.progress) {
-					p.progress = e.observed
+				if typ == 2 || typ == 4 {
+					if e.observed.After(p.progress) {
+						p.progress = e.observed
+					}
+					if e.directSrc != nil && p.direct != nil && e.directSrc.DstToString() != p.direct.DstToString() {
+						p.direct = e.directSrc
+						p.cfg.Direct = e.directSrc.DstToString()
+					}
 				}
 			}
 		}
 	}
 	h, d := p.cfg.Handle, p.direct
-	direct := d != nil && time.Since(p.progress) < 5*time.Second
-	probe := d != nil && !direct && time.Since(p.probe) >= 30*time.Second
-	if probe {
-		p.probe = time.Now()
+	direct := d != nil && now.Sub(p.progress) < 5*time.Second
+	if direct {
+		p.probeDefer = time.Time{}
+		if p.wake != nil {
+			close(p.wake)
+			p.wake = nil
+		}
+	}
+	probe := false
+	if d != nil && !direct && len(bufs) > 0 && now.Sub(p.probe) >= 30*time.Second {
+		// Prefer a payload-bearing datagram over a bare TCP ACK / keepalive
+		// for a short window so recovery probes elicit a peer reply instead of
+		// being immediately overwritten by the following request on relay.
+		if isSmallTransport(bufs[0]) {
+			if p.probeDefer.IsZero() {
+				p.probeDefer = now
+			} else if now.Sub(p.probeDefer) >= directProbeAckDefer {
+				probe = true
+			}
+		} else {
+			probe = true
+		}
+		if probe {
+			p.probe = now
+			p.probeDefer = time.Time{}
+		}
 	}
 	b.mu.Unlock()
 	if direct {
@@ -240,6 +463,7 @@ func (b *HybridBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 		b.mu.Lock()
 		p.progress = time.Time{}
+		p.failed = time.Now()
 		b.mu.Unlock()
 	} else if probe && len(bufs) > 0 {
 		// Send one probe exclusively on direct. Racing identical ciphertext
@@ -259,7 +483,9 @@ func (b *HybridBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 type endpoint struct {
 	netip.AddrPort
-	observed time.Time
+	observed  time.Time
+	directSrc conn.Endpoint
+	directGen uint64
 }
 
 func (e *endpoint) ClearSrc()           {}

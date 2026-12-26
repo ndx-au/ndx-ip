@@ -12,6 +12,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -31,6 +33,7 @@ import (
 	"github.com/ndx-au/ndx-ip/directory/snapshot"
 	"github.com/ndx-au/ndx-ip/directory/state"
 	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/internal/telemetry"
 	"github.com/ndx-au/ndx-ip/internal/version"
 )
 
@@ -47,7 +50,37 @@ type bootstrap struct {
 	Records           [][]byte
 }
 
-var invalid = errors.New("invalid directory configuration")
+var (
+	invalid          = errors.New("invalid directory configuration")
+	privateBootstrap = errors.New("private owner-only 0600 regular bootstrap file required")
+)
+
+func loadBootstrap(path string, expectedUID int) (bootstrap, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return bootstrap{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return bootstrap{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || !ok || int(stat.Uid) != expectedUID {
+		return bootstrap{}, privateBootstrap
+	}
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	var b bootstrap
+	if err := dec.Decode(&b); err != nil {
+		return bootstrap{}, invalid
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return bootstrap{}, invalid
+	}
+	return b, nil
+}
 
 func digest(s string) ([32]byte, error) {
 	raw, err := hex.DecodeString(s)
@@ -58,6 +91,10 @@ func digest(s string) ([32]byte, error) {
 }
 
 func run(ctx context.Context, args []string) error {
+	return runWith(ctx, args, os.Stderr)
+}
+
+func runWith(ctx context.Context, args []string, logOut io.Writer) error {
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Println("ndx-ipd", version.Version)
 		return nil
@@ -77,18 +114,28 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&config, "bundle", "", "alias for --bootstrap")
 	id := fs.Uint64("raft-id", 0, "local voter ID")
 	peers := fs.String("raft-peers", "", "comma-separated id=host:port entries")
+	join := fs.Bool("raft-join", false, "join an existing Mode 2 cluster as a replacement voter")
+	logFormat, logLevel := telemetry.AddLogFlags(fs)
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "") {
-		return invalid
-	}
-	data, err := os.ReadFile(config)
+	logger, err := telemetry.NewLogger(telemetry.LogConfig{
+		Format: *logFormat,
+		Level:  *logLevel,
+		Daemon: "ndx-ipd",
+		Output: logOut,
+	})
 	if err != nil {
 		return err
 	}
-	var b bootstrap
-	if json.Unmarshal(data, &b) != nil || b.Pin.OnlineMode != w.Mode(*mode) {
+	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "" || *join) {
+		return invalid
+	}
+	b, err := loadBootstrap(config, os.Geteuid())
+	if err != nil {
+		return err
+	}
+	if b.Pin.OnlineMode != w.Mode(*mode) {
 		return invalid
 	}
 	ca := x509.NewCertPool()
@@ -105,6 +152,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	api.CertExpiry = certs.NotAfterUnix
 	api.RaftID = *id
+	api.Logger = logger
 	var link *consensus.HTTPS
 	var ids []uint64
 	if *mode == 2 {
@@ -155,15 +203,31 @@ func run(ctx context.Context, args []string) error {
 	defer cancel()
 	var voter *consensus.Node
 	if *mode == 2 {
-		voter, err = consensus.Start(filepath.Join(*dir, "raft.db"), *id, ids, store, link)
+		raftPath := filepath.Join(*dir, "raft.db")
+		if *join {
+			existing := make([]uint64, 0, len(ids))
+			for _, v := range ids {
+				if v != *id {
+					existing = append(existing, v)
+				}
+			}
+			voter, err = consensus.StartJoin(raftPath, *id, existing, store, link)
+		} else {
+			voter, err = consensus.Start(raftPath, *id, ids, store, link)
+		}
 		if err != nil {
 			return err
 		}
 		defer voter.Close()
+		voter.SetAdminHandler(func(admins [][32]byte) {
+			_ = api.SetAdmins(admins)
+		})
 		link.Node = voter
 		api.Writer = voter
 		api.Leader = voter.Leader
+		api.AppliedIndex = voter.AppliedIndex
 		mux.Handle("/raft", link)
+		logger.Info("raft voter initialized", slog.Uint64("raft_id", *id), slog.Bool("join", *join), slog.Int("peers", len(ids)))
 	}
 	failures := make(chan error, 4)
 	if len(b.Records) > 0 && store.Generation() == 0 {
@@ -172,8 +236,10 @@ func run(ctx context.Context, args []string) error {
 		}
 		if voter == nil {
 			if err = initialize(); err != nil {
+				logger.Error("initial bootstrap submission failed", slog.String("error", err.Error()))
 				return err
 			}
+			logger.Info("initial bootstrap records committed", slog.Uint64("generation", store.Generation()))
 		} else {
 			go func() {
 				for store.Generation() == 0 {
@@ -183,7 +249,9 @@ func run(ctx context.Context, args []string) error {
 					case <-time.After(100 * time.Millisecond):
 					}
 					if voter.Leader() == *id {
+						logger.Info("raft leader initializing bootstrap records", slog.Uint64("raft_id", *id))
 						if err := initialize(); err != nil && store.Generation() == 0 {
+							logger.Error("raft bootstrap submission failed", slog.String("error", err.Error()))
 							failures <- err
 						}
 						return
@@ -212,6 +280,9 @@ func run(ctx context.Context, args []string) error {
 				if errors.As(err, &cause) && (cause.Code == w.REVOKED || cause.Code == w.DENIED || cause.Code == w.EQUIVOCATION) {
 					resolver.Invalidate()
 				}
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("local dns view subscription interrupted", slog.String("error", err.Error()))
+				}
 				select {
 				case <-ctx.Done():
 					return
@@ -224,14 +295,18 @@ func run(ctx context.Context, args []string) error {
 			defer server.Shutdown()
 			go func() { failures <- server.ListenAndServe() }()
 		}
+		logger.Info("local dns listener started", slog.String("dns_listen", *local))
 	}
+	logger.Info("directory server starting", slog.Int("mode", *mode), slog.String("listen", *listen), slog.Uint64("raft_id", *id), slog.Uint64("generation", store.Generation()))
 	srv := &http.Server{Addr: *listen, Handler: mux, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute}
 	defer srv.Close()
 	go func() { failures <- srv.ListenAndServeTLS("", "") }()
 	select {
 	case <-ctx.Done():
+		logger.Info("directory server shutting down", slog.Int("mode", *mode))
 		return nil
 	case err := <-failures:
+		logger.Error("directory server failed", slog.String("error", err.Error()))
 		return err
 	}
 }
@@ -246,7 +321,7 @@ func main() {
 
 func (b bootstrap) authorize() (*snapshot.API, crypto.KeyPair, error) {
 	signer, err := crypto.NewEd25519FromSeed(b.DirectorySeed)
-	if err != nil || w.Digest("KEYS", signer.Public()) != b.Pin.Directory || len(b.Admins) == 0 || len(b.Viewers) == 0 {
+	if err != nil || w.Digest("KEYS", signer.Public()) != b.Pin.Directory || len(b.Admins) == 0 {
 		return nil, crypto.KeyPair{}, invalid
 	}
 	api := &snapshot.API{Mode: b.Pin.OnlineMode, Admins: map[[32]byte]bool{}, Viewers: map[[32]byte]w.ID{}}
@@ -265,7 +340,7 @@ func (b bootstrap) authorize() (*snapshot.API, crypto.KeyPair, error) {
 		}
 		api.Viewers[h] = w.ID(v)
 	}
-	if api.Mode == 1 && len(b.Voters) != 0 || api.Mode == 2 && len(b.Voters) != 3 && len(b.Voters) != 5 {
+	if api.Mode == 1 && len(b.Voters) != 0 || api.Mode == 2 && (len(b.Voters) < 3 || len(b.Voters) > 6) {
 		return nil, crypto.KeyPair{}, invalid
 	}
 	used := map[[32]byte]bool{}

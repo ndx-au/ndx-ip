@@ -17,10 +17,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ndx-au/ndx-ip/core/identity"
 	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/internal/telemetry"
 	"github.com/ndx-au/ndx-ip/overlay/admission"
 	"github.com/ndx-au/ndx-ip/overlay/resolver"
 	"github.com/ndx-au/ndx-ip/overlay/service"
@@ -76,17 +78,146 @@ func (restrictedStreams) Dial(context.Context, service.ServiceRef) (net.Conn, se
 }
 func (restrictedStreams) Listen(service.ServiceRef) (service.Listener, error) { return nil, denied }
 
+// PoolConfig configures bounded per-(capability, generation) HTTP/2 transport
+// pooling inside Server. The zero value enables pooling with safe bounded defaults.
+type PoolConfig struct {
+	Disable              bool
+	MaxEntries           int
+	MaxIdleConnsPerEntry int
+	IdleTimeout          time.Duration
+}
+
+const (
+	defaultPoolMaxEntries   = 64
+	defaultPoolMaxIdleConns = 2
+	defaultPoolIdleTimeout  = 30 * time.Second
+)
+
+// poolKey covers every authority-defining dimension of service.VerifiedService
+// (matching SameAuthority) so pooled HTTP/2 transports are never shared across
+// capabilities, grants, actions, consequence classes, services, peers, or generations.
+type poolKey struct {
+	network    w.ID
+	generation uint64
+	capability w.ID
+	grant      w.ID
+	peer       service.PeerIdentity
+	ref        service.ServiceRef
+}
+
+func makePoolKey(v service.VerifiedService) poolKey {
+	return poolKey{
+		network:    v.Network,
+		generation: v.Generation,
+		capability: v.Capability,
+		grant:      v.Grant,
+		peer:       v.Peer,
+		ref:        v.Ref,
+	}
+}
+
+type poolEntry struct {
+	key      poolKey
+	lifetime context.Context
+	tr       *http.Transport
+	stopLife func() bool
+	lastUsed time.Time
+}
+
+type brokerEndpointCounter struct {
+	ok  atomic.Uint64
+	err atomic.Uint64
+}
+
+type brokerCounters struct {
+	identity    brokerEndpointCounter
+	resolve     brokerEndpointCounter
+	verify      brokerEndpointCounter
+	call        brokerEndpointCounter
+	diagnostics brokerEndpointCounter
+	metrics     brokerEndpointCounter
+	other       brokerEndpointCounter
+}
+
+func (c *brokerCounters) forPath(path string) *brokerEndpointCounter {
+	switch path {
+	case prefix + "identity":
+		return &c.identity
+	case prefix + "resolve":
+		return &c.resolve
+	case prefix + "verify":
+		return &c.verify
+	case prefix + "call":
+		return &c.call
+	case prefix + "diagnostics", "/v1/diagnostics":
+		return &c.diagnostics
+	case prefix + "metrics":
+		return &c.metrics
+	default:
+		return &c.other
+	}
+}
+
+func (c *brokerCounters) record(path string, ok bool) {
+	target := c.forPath(path)
+	if ok {
+		target.ok.Add(1)
+	} else {
+		target.err.Add(1)
+	}
+}
+
+func (c *brokerCounters) samples() []telemetry.Sample {
+	items := []struct {
+		name string
+		cnt  *brokerEndpointCounter
+	}{
+		{"call", &c.call},
+		{"diagnostics", &c.diagnostics},
+		{"identity", &c.identity},
+		{"metrics", &c.metrics},
+		{"resolve", &c.resolve},
+		{"verify", &c.verify},
+	}
+	samples := make([]telemetry.Sample, 0, len(items)*2+2)
+	for _, it := range items {
+		samples = append(samples,
+			telemetry.UintSample(it.cnt.ok.Load(), telemetry.Label{Name: "endpoint", Value: it.name}, telemetry.Label{Name: "result", Value: "ok"}),
+			telemetry.UintSample(it.cnt.err.Load(), telemetry.Label{Name: "endpoint", Value: it.name}, telemetry.Label{Name: "result", Value: "error"}),
+		)
+	}
+	if c.other.ok.Load() > 0 || c.other.err.Load() > 0 {
+		samples = append(samples,
+			telemetry.UintSample(c.other.ok.Load(), telemetry.Label{Name: "endpoint", Value: "other"}, telemetry.Label{Name: "result", Value: "ok"}),
+			telemetry.UintSample(c.other.err.Load(), telemetry.Label{Name: "endpoint", Value: "other"}, telemetry.Label{Name: "result", Value: "error"}),
+		)
+	}
+	return samples
+}
+
 type Server struct {
-	Diagnostics func() Status
+	Diagnostics     func() Status
+	RenewalFailures func() uint64
+	Pool            PoolConfig
 	restrictedStreams
-	engine  *transport.Engine
-	slots   chan struct{}
-	mu      sync.Mutex
-	pending map[string]time.Time
+	engine    *transport.Engine
+	slots     chan struct{}
+	mu        sync.Mutex
+	pending   map[string]time.Time
+	poolMu    sync.Mutex
+	pool      map[poolKey]*poolEntry
+	closed    bool
+	poolDials atomic.Uint64
+	requests  brokerCounters
 }
 
 func New(e *transport.Engine) *Server {
-	return &Server{engine: e, slots: make(chan struct{}, 32), pending: make(map[string]time.Time)}
+	return &Server{
+		engine:  e,
+		slots:   make(chan struct{}, 32),
+		pending: make(map[string]time.Time),
+		pool:    make(map[poolKey]*poolEntry),
+	}
 }
 
 var _ service.Overlay = (*Server)(nil)
@@ -96,8 +227,162 @@ func (s *Server) Verify(ref service.ServiceRef) (service.VerifiedService, error)
 	return s.engine.Verify(ref)
 }
 
-// Close deactivates the engine. Cancel the Serve context to stop accepting IPC.
-func (s *Server) Close() error { return s.engine.Close() }
+func (s *Server) closePool(markClosed bool) {
+	s.poolMu.Lock()
+	if markClosed {
+		s.closed = true
+	}
+	entries := make([]*poolEntry, 0, len(s.pool))
+	for k, e := range s.pool {
+		entries = append(entries, e)
+		delete(s.pool, k)
+	}
+	s.poolMu.Unlock()
+	for _, e := range entries {
+		if e.stopLife != nil {
+			e.stopLife()
+		}
+		e.tr.CloseIdleConnections()
+	}
+}
+
+func (s *Server) evictEntry(key poolKey, target *poolEntry) {
+	s.poolMu.Lock()
+	if cur, ok := s.pool[key]; ok && cur == target {
+		delete(s.pool, key)
+	}
+	s.poolMu.Unlock()
+	target.tr.CloseIdleConnections()
+}
+
+func (s *Server) poolSize() int {
+	s.poolMu.Lock()
+	defer s.poolMu.Unlock()
+	return len(s.pool)
+}
+
+func (s *Server) newTransport(lifetime context.Context, decision service.VerifiedService, maxIdle int, idleTimeout time.Duration) *http.Transport {
+	ref := decision.Ref
+	return &http.Transport{
+		ForceAttemptHTTP2:      true,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16384,
+		MaxIdleConns:           maxIdle,
+		MaxIdleConnsPerHost:    maxIdle,
+		IdleConnTimeout:        idleTimeout,
+		DialTLSContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			if lifetime.Err() != nil {
+				return nil, denied
+			}
+			dctx, dcancel := context.WithCancel(dialCtx)
+			stop := context.AfterFunc(lifetime, dcancel)
+			s.poolDials.Add(1)
+			conn, current, err := s.engine.Dial(dctx, ref)
+			stop()
+			dcancel()
+			if err == nil && (lifetime.Err() != nil || !current.SameAuthority(decision)) {
+				conn.Close()
+				return nil, denied
+			}
+			return conn, err
+		},
+	}
+}
+
+func (s *Server) acquireTransport(lifetime context.Context, decision service.VerifiedService) (*http.Transport, func()) {
+	maxIdle := s.Pool.MaxIdleConnsPerEntry
+	if maxIdle <= 0 {
+		maxIdle = defaultPoolMaxIdleConns
+	}
+	idleTimeout := s.Pool.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultPoolIdleTimeout
+	}
+	if s.Pool.Disable || lifetime == nil || lifetime.Err() != nil {
+		tr := s.newTransport(lifetime, decision, 1, idleTimeout)
+		return tr, tr.CloseIdleConnections
+	}
+	maxEntries := s.Pool.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultPoolMaxEntries
+	}
+	key := makePoolKey(decision)
+	now := time.Now()
+	var evicted []*poolEntry
+
+	s.poolMu.Lock()
+	if s.closed {
+		s.poolMu.Unlock()
+		tr := s.newTransport(lifetime, decision, 1, idleTimeout)
+		return tr, tr.CloseIdleConnections
+	}
+	if s.pool == nil {
+		s.pool = make(map[poolKey]*poolEntry)
+	}
+	if cur, ok := s.pool[key]; ok {
+		if cur.lifetime == lifetime && lifetime.Err() == nil {
+			cur.lastUsed = now
+			tr := cur.tr
+			s.poolMu.Unlock()
+			return tr, func() {}
+		}
+		delete(s.pool, key)
+		evicted = append(evicted, cur)
+	}
+	for len(s.pool) >= maxEntries {
+		var oldestKey poolKey
+		var oldest *poolEntry
+		for k, e := range s.pool {
+			if oldest == nil || e.lastUsed.Before(oldest.lastUsed) {
+				oldestKey = k
+				oldest = e
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(s.pool, oldestKey)
+		evicted = append(evicted, oldest)
+	}
+	tr := s.newTransport(lifetime, decision, maxIdle, idleTimeout)
+	entry := &poolEntry{
+		key:      key,
+		lifetime: lifetime,
+		tr:       tr,
+		lastUsed: now,
+	}
+	entry.stopLife = context.AfterFunc(lifetime, func() {
+		s.evictEntry(key, entry)
+	})
+	if lifetime.Err() != nil {
+		s.poolMu.Unlock()
+		entry.stopLife()
+		for _, e := range evicted {
+			if e.stopLife != nil {
+				e.stopLife()
+			}
+			e.tr.CloseIdleConnections()
+		}
+		return tr, tr.CloseIdleConnections
+	}
+	s.pool[key] = entry
+	s.poolMu.Unlock()
+
+	for _, e := range evicted {
+		if e.stopLife != nil {
+			e.stopLife()
+		}
+		e.tr.CloseIdleConnections()
+	}
+	return tr, func() {}
+}
+
+// Close evicts and closes all pooled transports and deactivates the engine.
+// Cancel the Serve context to stop accepting IPC.
+func (s *Server) Close() error {
+	s.closePool(true)
+	return s.engine.Close()
+}
 
 // Serve takes ownership of l. Injected listeners must authenticate their callers.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
@@ -109,6 +394,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { h.Close() })
 	defer stop()
 	defer h.Close()
+	defer s.closePool(false)
 	err := h.Serve(l)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -143,28 +429,138 @@ func (s *Server) consume(id string) bool {
 
 var denied = w.Fail(w.DENIED, "broker policy")
 
+type upstreamError struct{ err error }
+
+func (e upstreamError) Error() string { return e.err.Error() }
+func (e upstreamError) Unwrap() error { return e.err }
+
+func errorStatus(err error) (int, w.Code) {
+	var up upstreamError
+	if errors.As(err, &up) {
+		return http.StatusBadGateway, w.UNAVAILABLE
+	}
+	code := w.DENIED
+	if e, ok := errors.AsType[*w.Error](err); ok {
+		code = e.Code
+	}
+	switch code {
+	case w.UNAVAILABLE, w.STALE:
+		return http.StatusServiceUnavailable, code
+	case w.LIMIT:
+		return http.StatusRequestEntityTooLarge, code
+	default:
+		return http.StatusForbidden, code
+	}
+}
+
+// MetricsFamilies returns public-only Prometheus metric families for ndx-netd.
+func (s *Server) MetricsFamilies() []telemetry.Family {
+	var st Status
+	if s.Diagnostics != nil {
+		st = s.Diagnostics()
+	}
+	var peers int
+	var handshakes uint64
+	if s.engine != nil {
+		handshakes = s.engine.HandshakeFailures()
+		if t := s.engine.Snapshot(); t != nil {
+			peers = len(t.Peers())
+			if s.Diagnostics == nil {
+				st.Generation = t.Generation()
+				st.Stale = t.Current(uint64(time.Now().Unix())) != nil
+			}
+		}
+	}
+	var renewalFailures uint64
+	if s.RenewalFailures != nil {
+		renewalFailures = s.RenewalFailures()
+	}
+	return []telemetry.Family{
+		{
+			Name:    "ndx_netd_generation",
+			Help:    "Current verified authority generation active in ndx-netd.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.UintSample(st.Generation)},
+		},
+		{
+			Name:    "ndx_netd_stale",
+			Help:    "1 if the active view is stale or expired, 0 otherwise.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.BoolSample(st.Stale)},
+		},
+		{
+			Name:    "ndx_netd_peers",
+			Help:    "Current number of admitted remote overlay peers.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(int64(peers))},
+		},
+		{
+			Name:    "ndx_netd_relay_connected",
+			Help:    "1 if the outbound relay session is connected, 0 otherwise.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.BoolSample(st.RelayConnected)},
+		},
+		{
+			Name:    "ndx_netd_cert_not_after_unix",
+			Help:    "Unix timestamp when the local online client TLS certificate expires.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(st.CertNotAfterUnix)},
+		},
+		{
+			Name:    "ndx_netd_relay_grant_expires_unix",
+			Help:    "Unix timestamp when the active relay grant expires.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.UintSample(st.GrantExpiresUnix)},
+		},
+		{
+			Name:    "ndx_netd_handshake_failures_total",
+			Help:    "Total failed overlay TLS or capability verification handshakes.",
+			Type:    telemetry.CounterType,
+			Samples: []telemetry.Sample{telemetry.UintSample(handshakes)},
+		},
+		{
+			Name:    "ndx_netd_renewal_failures_total",
+			Help:    "Total directory view or relay grant renewal failures.",
+			Type:    telemetry.CounterType,
+			Samples: []telemetry.Sample{telemetry.UintSample(renewalFailures)},
+		},
+		{
+			Name:    "ndx_netd_broker_requests_total",
+			Help:    "Total broker IPC HTTP requests by endpoint and result.",
+			Type:    telemetry.CounterType,
+			Samples: s.requests.samples(),
+		},
+	}
+}
+
 func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	out.Header().Set("Cache-Control", "no-store")
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	default:
-		http.Error(out, "LIMIT", 429)
+		s.requests.record(r.URL.Path, false)
+		http.Error(out, "LIMIT", http.StatusTooManyRequests)
 		return
 	}
 	if r.URL.IsAbs() || r.URL.RawPath != "" {
-		http.Error(out, "POLICY", 403)
+		s.requests.record(r.URL.Path, false)
+		http.Error(out, "POLICY", http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == prefix+"metrics" {
+		s.requests.record(r.URL.Path, true)
+		telemetry.WriteHTTP(out, s.MetricsFamilies())
 		return
 	}
 	result, err := s.dispatch(out, r)
 	if err != nil {
-		code := w.DENIED
-		if e, ok := errors.AsType[*w.Error](err); ok {
-			code = e.Code
-		}
-		http.Error(out, code.String(), 403)
+		s.requests.record(r.URL.Path, false)
+		status, code := errorStatus(err)
+		http.Error(out, code.String(), status)
 		return
 	}
+	s.requests.record(r.URL.Path, true)
 	out.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(out).Encode(result)
 }
@@ -298,17 +694,10 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	var zero Response
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// A fresh transport prevents HTTP/2 reuse across capability boundaries.
-	tr := &http.Transport{ForceAttemptHTTP2: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
-		DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-			conn, current, err := s.engine.Dial(ctx, ref)
-			if err == nil && (lifetime.Err() != nil || !current.SameAuthority(decision)) {
-				conn.Close()
-				return nil, denied
-			}
-			return conn, err
-		}}
-	defer tr.CloseIdleConnections()
+	stopLife := context.AfterFunc(lifetime, cancel)
+	defer stopLife()
+	tr, cleanup := s.acquireTransport(lifetime, decision)
+	defer cleanup()
 	if c.Path == "" {
 		c.Path = "/" + string(ref.Name)
 	}
@@ -324,7 +713,13 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		return zero, err
+		if lifetime.Err() != nil {
+			return zero, denied
+		}
+		if _, ok := errors.AsType[*w.Error](err); ok {
+			return zero, err
+		}
+		return zero, upstreamError{err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 == 3 || resp.ProtoMajor != 2 || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
@@ -332,7 +727,10 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return zero, err
+		if _, ok := errors.AsType[*w.Error](err); ok {
+			return zero, err
+		}
+		return zero, upstreamError{err: err}
 	}
 	if len(body) > maxBody {
 		return zero, w.Fail(w.LIMIT, "response")
