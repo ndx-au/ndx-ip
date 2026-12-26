@@ -6,13 +6,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -31,6 +34,7 @@ import (
 	"github.com/ndx-au/ndx-ip/enrollment"
 	"github.com/ndx-au/ndx-ip/ingress"
 	"github.com/ndx-au/ndx-ip/internal/version"
+	"github.com/ndx-au/ndx-ip/overlay/admission"
 	"github.com/ndx-au/ndx-ip/overlay/transport"
 	"github.com/ndx-au/ndx-ip/relay"
 )
@@ -93,8 +97,8 @@ func configureRelay(ctx context.Context, s state, cfg *transport.Config, dial di
 	if err != nil {
 		return nil, err
 	}
-	if len(s.RelayPeers) == 0 || s.RelayGrantFile == "" {
-		return nil, errors.New("relay peers and grant file required")
+	if s.RelayGrantFile == "" {
+		return nil, errors.New("relay grant file required")
 	}
 	key, err := crypto.NewEd25519FromSeed(s.RelaySeed)
 	if err != nil || bytes.Equal(s.RelaySeed, s.TLS) || bytes.Equal(s.RelaySeed, s.WG) {
@@ -120,7 +124,7 @@ func configureRelay(ctx context.Context, s state, cfg *transport.Config, dial di
 	endpoints := make(map[w.ID]netip.AddrPort, len(s.RelayPeers))
 	for name, p := range s.RelayPeers {
 		id, err := identity.ParseDeviceID(name)
-		if err != nil || w.ID(id) == cfg.Device || len(p.Handle) != len(w.Nonce{}) || p.Address.Addr().Zone() != "" || p.Address.Addr().Is4In6() {
+		if err != nil || w.ID(id) == cfg.Device || len(p.Handle) != len(w.Nonce{}) || !p.Address.IsValid() || !p.Address.Addr().Is6() || p.Address.Port() == 0 || p.Address.Addr().Zone() != "" || p.Address.Addr().Is4In6() {
 			return nil, errors.New("invalid relay peer")
 		}
 		if p.Direct != "" {
@@ -150,6 +154,37 @@ func configureRelay(ctx context.Context, s state, cfg *transport.Config, dial di
 	}
 	cfg.Bind = hb
 	return hb, nil
+}
+
+// deriveRelayAddr returns a deterministic, collision-free synthetic IPv6
+// AddrPort (in fc00:0000:ffff::/48, distinct from RFC 4193 fd00::/8 overlay
+// addresses and any existing static/dynamic peer addresses) used solely as a
+// per-peer HybridBind identity per ADR 0001.
+func deriveRelayAddr(pin, dev w.ID, used map[netip.Addr]bool) netip.AddrPort {
+	const synthPort = 51820
+	for counter := uint32(0); ; counter++ {
+		h := sha256.New()
+		h.Write([]byte("ndx-relay-bind-v1"))
+		h.Write(pin[:])
+		h.Write(dev[:])
+		var ctr [4]byte
+		binary.BigEndian.PutUint32(ctr[:], counter)
+		h.Write(ctr[:])
+		sum := h.Sum(nil)
+		var ip [16]byte
+		ip[0] = 0xfc
+		ip[1] = 0x00
+		ip[2] = 0x00
+		ip[3] = 0x00
+		ip[4] = 0xff
+		ip[5] = 0xff
+		copy(ip[6:], sum[:10])
+		addr := netip.AddrFrom16(ip)
+		if !used[addr] {
+			used[addr] = true
+			return netip.AddrPortFrom(addr, synthPort)
+		}
+	}
 }
 
 var (
@@ -404,6 +439,23 @@ func (m *managed) serveServices(ctx context.Context, e *transport.Engine, socket
 	return first
 }
 
+// filterRelayHandles keeps only non-zero verified handles targeting pin for
+// admitted remote peers, ignoring mismatched server pins, zero handles, self,
+// and unadmitted or revoked devices.
+func filterRelayHandles(raw w.Handles, local, pin w.ID, admitted map[w.ID]admission.Peer) map[w.ID]w.Nonce {
+	out := make(map[w.ID]w.Nonce)
+	for _, h := range raw {
+		if h.Server != pin || h.Value == (w.Nonce{}) || h.Device == local {
+			continue
+		}
+		if _, ok := admitted[h.Device]; !ok {
+			continue
+		}
+		out[h.Device] = h.Value
+	}
+	return out
+}
+
 func (m *managed) followStream(ctx context.Context, s state, cfg transport.Config, serve func(context.Context, *transport.Engine) error, dial dialFunc, after func(time.Duration) <-chan time.Time) error {
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(s.CA)
@@ -428,10 +480,99 @@ func (m *managed) followStream(ctx context.Context, s state, cfg transport.Confi
 	var engine *transport.Engine
 	hb, _ := cfg.Bind.(*relay.HybridBind)
 	var pin w.ID
+	staticRelay := make(map[w.ID]relayPeer, len(s.RelayPeers))
+	managedRelay := make(map[w.ID]netip.AddrPort, len(s.RelayPeers))
+	staticEndpoints := make(map[w.ID]netip.AddrPort, len(s.Endpoints))
+	for peerName, ep := range s.Endpoints {
+		dev, err := identity.ParseDeviceID(peerName)
+		if err != nil {
+			return err
+		}
+		staticEndpoints[w.ID(dev)] = ep
+	}
 	if hb != nil {
 		if pin, err = s.relayServer(); err != nil {
 			return err
 		}
+		for peerName, rp := range s.RelayPeers {
+			dev, err := identity.ParseDeviceID(peerName)
+			if err != nil {
+				return err
+			}
+			staticRelay[w.ID(dev)] = rp
+			managedRelay[w.ID(dev)] = rp.Address
+		}
+	}
+	reconcileRelay := func(eng *transport.Engine) error {
+		if hb == nil {
+			return nil
+		}
+		table := eng.Snapshot()
+		if table == nil {
+			return nil
+		}
+		peers := table.Peers()
+		admitted := make(map[w.ID]admission.Peer, len(peers))
+		usedAddrs := make(map[netip.Addr]bool, len(peers)+len(staticRelay)+len(managedRelay)+1)
+		usedAddrs[table.Local().Address] = true
+		for _, p := range peers {
+			admitted[p.Device] = p
+			usedAddrs[p.Address] = true
+		}
+		for _, rp := range staticRelay {
+			if rp.Address.IsValid() {
+				usedAddrs[rp.Address.Addr()] = true
+			}
+		}
+		for dev, addr := range managedRelay {
+			if _, ok := admitted[dev]; ok {
+				usedAddrs[addr.Addr()] = true
+			}
+		}
+
+		// Collect verified handles targeting this relay pin for admitted peers only.
+		handles := filterRelayHandles(table.Handles(uint64(time.Now().Unix())), cfg.Device, pin, admitted)
+
+		desiredEndpoints := make(map[w.ID]netip.AddrPort, len(admitted))
+		maps.Copy(desiredEndpoints, staticEndpoints)
+
+		// Prune revoked or departed peers from HybridBind immediately.
+		for dev, addr := range managedRelay {
+			if _, ok := admitted[dev]; !ok {
+				hb.RemovePeer(addr)
+				delete(managedRelay, dev)
+				delete(desiredEndpoints, dev)
+			}
+		}
+
+		// Upsert admitted peers that have verified handles (or static relay mappings).
+		for dev := range admitted {
+			hVal, hasHandle := handles[dev]
+			sp, hasStatic := staticRelay[dev]
+			if hasHandle {
+				var addr netip.AddrPort
+				var direct string
+				if hasStatic {
+					addr = sp.Address
+					direct = sp.Direct
+				} else if existing, ok := managedRelay[dev]; ok {
+					addr = existing
+				} else {
+					addr = deriveRelayAddr(pin, dev, usedAddrs)
+				}
+				if err := hb.UpsertPeer(relay.PeerPath{Address: addr, Handle: hVal, Direct: direct}); err != nil {
+					return err
+				}
+				managedRelay[dev] = addr
+				desiredEndpoints[dev] = addr
+			} else if hasStatic {
+				// Preserve initial static relay entry until a view handle arrives.
+				managedRelay[dev] = sp.Address
+				desiredEndpoints[dev] = sp.Address
+			}
+		}
+
+		return eng.SetEndpoints(desiredEndpoints)
 	}
 	apply := func(view [][]byte) error {
 		first := engine == nil
@@ -444,18 +585,8 @@ func (m *managed) followStream(ctx context.Context, s state, cfg transport.Confi
 		} else if err := engine.ApplyView(view); err != nil {
 			return err
 		}
-		if hb != nil {
-			table := engine.Snapshot()
-			for _, h := range table.Handles(uint64(time.Now().Unix())) {
-				if h.Server != pin {
-					continue
-				}
-				if peer, ok := s.RelayPeers[identity.DeviceID(h.Device).String()]; ok {
-					if err := hb.UpdateHandle(peer.Address, h.Value); err != nil {
-						return err
-					}
-				}
-			}
+		if err := reconcileRelay(engine); err != nil {
+			return err
 		}
 		if first {
 			done = make(chan error, 1)

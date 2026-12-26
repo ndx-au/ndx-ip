@@ -475,7 +475,7 @@ func testRelay(t *testing.T, ctx context.Context, n *enrollment.Network, ids [2]
 		{"short seed", func(v *state) { v.RelaySeed = v.RelaySeed[:31] }},
 		{"reused key", func(v *state) { v.RelaySeed = v.WG }},
 		{"missing grant", func(v *state) { v.RelayGrantFile += ".missing" }},
-		{"empty peers", func(v *state) { v.RelayPeers = nil }},
+		{"empty grant path", func(v *state) { v.RelayGrantFile = "" }},
 		{"bad handle", func(v *state) {
 			v.RelayPeers = map[string]relayPeer{identity.DeviceID(ids[1]).String(): {Address: addr, Handle: initial[:15]}}
 		}},
