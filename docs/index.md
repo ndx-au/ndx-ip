@@ -49,6 +49,7 @@ Read the chapters in order or jump directly to the tutorial for your use case:
 | [Directory HA and DNS tutorial](directory-ha-dns-tutorial.md) | Guide | Deploy Mode 1 and Mode 2 `ndx-ipd` Raft clusters, stream `ZoneDelta` updates, and serve `*.ndx.internal` DNS |
 | [Broker isolation tutorial](broker-isolation-tutorial.md) | Guide | Isolate keys in `ndx-netd` for non-Go runtimes, containers, and AI agents |
 | [Security and recovery playbook](security-recovery-playbook.md) | Playbook | Execute 2-of-3 root recovery, live revocation, quarantine response, and forward-only rollback |
+| [External qualification drills](qualification-drills.md) | Playbook | Run separate-UID `ndx-netd` + Mode 2 failover, multi-host NAT `ndx-relay`, and native OpenBSD/FreeBSD/macOS drills |
 | [API and CLI reference](api-reference.md) | Reference | Inspect all wire record kinds, error codes, Go interfaces, and CLI flags |
 
 For AI coding agents integrating `ndx-ip` into external software, read [AGENTS-IMPLEMENT.md](../AGENTS-IMPLEMENT.md).
