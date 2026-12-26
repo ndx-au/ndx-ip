@@ -42,19 +42,106 @@ func online(raw [][]byte, pin *Pin, now uint64) (*Zone, error) {
 	if len(e.byKind[11]) == 0 || len(e.byKind[43]) != 0 {
 		return nil, invalid
 	}
-	// A fresh scoped checkpoint carries the root-signed checkpoint chain.
-	// Replay historical restrictions, never historical service authority.
+	// A fresh scoped checkpoint carries the root-signed checkpoint chain
+	// anchored at generation 1, a root-signed compacted epoch (NetworkManifest.Minimum),
+	// or a pinned warm checkpoint. Replay historical restrictions, never historical service authority.
 	chain := e.byKind[11]
+	slices.SortFunc(chain, func(a, b w.ID) int { return cmp.Compare(e.records[a].Body.Sequence, e.records[b].Body.Sequence) })
+	epoch := uint64(e.manifest.Minimum)
 	if len(chain) > 1 {
-		if len(e.byKind[42]) != 1 || len(e.byKind[40]) != 1 {
+		hasView := len(e.byKind[40])+len(e.byKind[41])+len(e.byKind[42]) > 0
+		if hasView && (len(e.byKind[42]) != 1 || len(e.byKind[40]) != 1 || len(e.byKind[41]) != 0) {
 			return nil, invalid
 		}
-		slices.SortFunc(chain, func(a, b w.ID) int { return cmp.Compare(e.records[a].Body.Sequence, e.records[b].Body.Sequence) })
+	}
+	cid := chain[len(chain)-1]
+	cp := e.records[cid]
+	c := cp.Body.Fields.(w.AuthorityCheckpoint)
+	gen := cp.Body.Sequence
+	firstSeq := e.records[chain[0]].Body.Sequence
+	if gen < p.Generation || gen < epoch {
+		return nil, regression
+	}
+	if p.Checkpoint != (w.ID{}) && gen == p.Generation && cid != p.Checkpoint {
+		if err = e.root.Verify(cp, now); err != nil {
+			return nil, err
+		}
+		return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
+	}
+	if cp.Body.ValidAt(now) != nil {
+		return nil, invalid
+	}
+	if (gen == 1) != (c.Previous == w.Optional{}) {
+		return nil, regression
+	}
+
+	compactedFinal := false
+	prior := p
+	switch {
+	case p.Checkpoint != (w.ID{}) && gen == p.Generation:
+		// Same-generation renewal: only the current checkpoint may be present.
+		if len(chain) != 1 {
+			return nil, regression
+		}
+		prior.Checkpoint = w.ID(c.Previous)
+		prior.Generation = gen - 1
+	case len(chain) == 1:
+		switch {
+		case p.Checkpoint != (w.ID{}) && gen == p.Generation+1:
+			// Direct +1 step from pinned checkpoint (must link Previous == p.Checkpoint).
+		case gen == 1 && p.Checkpoint == (w.ID{}):
+			// Initial generation 1 cold start.
+		case epoch > 1 && gen == epoch && (p.Checkpoint == (w.ID{}) || p.Generation < epoch):
+			// O(1) single-checkpoint compacted epoch anchor.
+			compactedFinal = true
+		default:
+			return nil, regression
+		}
+	default:
+		// Multi-checkpoint tail [firstSeq .. gen]: verify anchor and contiguous links.
 		history := revocation.New(p.Authority.Zone)
-		for _, id := range chain {
+		useCompactedStart := false
+		switch {
+		case p.Checkpoint != (w.ID{}) && firstSeq == p.Generation+1:
+			// Warm reconnect tail (p.Generation .. gen] linking directly from p.Checkpoint.
+			for _, id := range p.Denied {
+				history.Denied[id] = true
+			}
+			for _, f := range p.Floors {
+				history.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
+			}
+			history.Checkpoint = revocation.Position{Sequence: p.Generation, ID: p.Checkpoint}
+		case epoch > 1 && firstSeq == epoch:
+			// Compacted epoch tail [epoch .. gen].
+			if p.Checkpoint != (w.ID{}) && p.Generation < epoch {
+				for _, id := range p.Denied {
+					history.Denied[id] = true
+				}
+				for _, f := range p.Floors {
+					history.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
+				}
+				history.Checkpoint = revocation.Position{Sequence: p.Generation, ID: p.Checkpoint}
+			}
+			useCompactedStart = true
+		case firstSeq == 1:
+			// Full uncompacted chain [1 .. gen].
+		default:
+			return nil, regression
+		}
+		for i, id := range chain {
 			r := e.records[id]
-			if err := history.Apply(e.root, r, min(now, r.Body.End-1)); err != nil {
-				return nil, err
+			at := min(now, r.Body.End-1)
+			if i == len(chain)-1 {
+				at = now
+			}
+			if i == 0 && useCompactedStart {
+				if err := history.ApplyCompacted(e.root, r, epoch, at); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := history.Apply(e.root, r, at); err != nil {
+					return nil, err
+				}
 			}
 			if r.Body.Sequence == p.Generation && p.Checkpoint != (w.ID{}) && id != p.Checkpoint {
 				return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
@@ -64,40 +151,10 @@ func online(raw [][]byte, pin *Pin, now uint64) (*Zone, error) {
 			delete(e.records, id)
 		}
 		e.byKind[11] = chain[len(chain)-1:]
-	}
-	cid := e.byKind[11][0]
-	cp := e.records[cid]
-	c := cp.Body.Fields.(w.AuthorityCheckpoint)
-	gen := cp.Body.Sequence
-	if gen < p.Generation {
-		return nil, regression
-	}
-	if cp.Body.ValidAt(now) != nil {
-		return nil, invalid
-	}
-	if gen > 1 && (p.Checkpoint == (w.ID{}) || gen > p.Generation+1) {
-		if uint64(len(chain)) != gen {
-			return nil, regression
-		}
-		p.Checkpoint = chain[len(chain)-2]
-		p.Generation = gen - 1
-	}
-	if p.Checkpoint != (w.ID{}) && gen == p.Generation && cid != p.Checkpoint {
-		if err = e.root.Verify(cp, now); err != nil {
-			return nil, err
-		}
-		return nil, w.Fail(w.EQUIVOCATION, "checkpoint")
-	}
-	if gen < max(p.Generation, uint64(e.manifest.Minimum)) || (gen == 1) != (c.Previous == w.Optional{}) || (p.Checkpoint != (w.ID{}) && gen > p.Generation+1) {
-		return nil, regression
-	}
-	// Recheck coverage even for a renewal at an already accepted position.
-	prior := p
-	if prior.Checkpoint == cid {
-		prior.Checkpoint = w.ID(c.Previous)
+		prior.Checkpoint = chain[len(chain)-2]
 		prior.Generation = gen - 1
 	}
-	if err = e.restrictions(prior, cp, now); err != nil {
+	if err = e.restrictions(prior, cp, now, compactedFinal); err != nil {
 		return nil, err
 	}
 	tombs := e.byKind[10]
@@ -312,7 +369,8 @@ func VerifyView(pin *Pin, raw [][]byte, dev w.ID, now uint64) (map[w.ID]w.Record
 			}
 			switch a := x.(type) {
 			case w.ZoneCheckpoint:
-				if (p.Generation == 1) != (a.Previous == w.Optional{}) || a.Network != v.Network || a.Checkpoint != v.Checkpoint || !slices.Equal(a.Live, v.Objects) {
+				compactedOrigin := uint64(e.manifest.Minimum) > 1 && p.Generation == uint64(e.manifest.Minimum)
+				if ((p.Generation == 1) != (a.Previous == w.Optional{}) && !(compactedOrigin && a.Previous == w.Optional{})) || a.Network != v.Network || a.Checkpoint != v.Checkpoint || !slices.Equal(a.Live, v.Objects) {
 					return nil, invalid
 				}
 				p.Snapshot = id

@@ -188,6 +188,40 @@ func (n *Network) SetProfile(profile w.Profile, now uint64) error {
 	return nil
 }
 
+// AdvanceMinimum signs a higher-sequence NetworkManifest advancing the
+// root-signed compacted checkpoint floor monotonically without altering wire types.
+func (n *Network) AdvanceMinimum(minimum uint64, now uint64) error {
+	if minimum == 0 {
+		return w.Fail(w.ROLLBACK, "minimum")
+	}
+	r, err := w.Parse(n.Manifest)
+	if err != nil {
+		return err
+	}
+	m, ok := r.Body.Fields.(w.NetworkManifest)
+	if !ok {
+		return invalid
+	}
+	if minimum < uint64(m.Minimum) {
+		return w.Fail(w.ROLLBACK, "minimum")
+	}
+	m.Minimum = w.Positive(minimum)
+	seq := r.Body.Sequence + 1
+	start := min(r.Body.Start, now)
+	if start == 0 {
+		start = now
+	}
+	i := issuer{start, n.End, nil}
+	raw, id := i.sign(n.Seed, 32, seq, m)
+	if i.err != nil {
+		return i.err
+	}
+	n.Manifest = raw
+	n.Pin.Manifest = seq
+	n.Pin.ManifestID = id
+	return nil
+}
+
 func (n *Network) Backup() (crypto.Package, []crypto.Share, error) {
 	key, e := crypto.FromSeed(4, n.Seed)
 	if e != nil {

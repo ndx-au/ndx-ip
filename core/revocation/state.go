@@ -109,6 +109,58 @@ func (s *State) Apply(root authority.Root, r w.Record, now uint64) error {
 	return nil
 }
 
+// ApplyCompacted verifies a dual-root-signed AuthorityCheckpoint at Sequence >= minimum
+// without requiring contiguous step-by-step replay from sequence 1. Existing Denied
+// entries and stream Floors must be preserved monotonically.
+func (s *State) ApplyCompacted(root authority.Root, r w.Record, minimum uint64, now uint64) error {
+	if e := root.Verify(r, now); e != nil {
+		return e
+	}
+	if root.Pin.Zone != s.Zone {
+		return w.Fail(w.TRUST, "zone")
+	}
+	x, ok := r.Body.Fields.(w.AuthorityCheckpoint)
+	if !ok {
+		return w.Fail(w.TRUST, "unexpected restriction")
+	}
+	p, e := s.Checkpoint.Advance(r)
+	if e != nil {
+		return e
+	}
+	if minimum < 1 {
+		minimum = 1
+	}
+	if x.Zone != s.Zone || p.Sequence < minimum || (p.Sequence == 1) != (x.Previous == w.Optional{}) {
+		return rollback
+	}
+	floors := make(map[Stream]uint64, len(x.Floors))
+	for _, f := range x.Floors {
+		k := Stream{f.Kind, f.Subject}
+		floors[k] = max(floors[k], f.Minimum)
+	}
+	for k, v := range s.Floors {
+		if n, ok := floors[k]; !ok || n < v {
+			return rollback
+		}
+	}
+	denied := make(map[w.ID]bool, len(x.Denied))
+	for _, id := range x.Denied {
+		denied[id] = true
+	}
+	for id := range s.Denied {
+		if !denied[id] {
+			return rollback
+		}
+	}
+	s.Floors = floors
+	for id := range denied {
+		s.Denied[id] = true
+	}
+	s.Checkpoint = p
+	s.ValidUntil = min(root.Body.End, r.Body.End)
+	return nil
+}
+
 type Dependency struct {
 	Body    w.Body
 	Subject w.ID

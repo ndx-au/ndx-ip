@@ -540,7 +540,7 @@ func verify(pin *Pin, data []byte, now uint64, out *map[w.ID]w.Record) error {
 		}
 		delete(e.routes, v.Viewer)
 	}
-	if err = e.restrictions(*pin, cp, now); err != nil {
+	if err = e.restrictions(*pin, cp, now, false); err != nil {
 		return err
 	}
 	if err = e.continuity(pin, now); err != nil {
@@ -563,16 +563,13 @@ func verify(pin *Pin, data []byte, now uint64, out *map[w.ID]w.Record) error {
 }
 
 // Merge signed restrictions only after verifying the entire proposed graph.
-func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
+func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64, compacted bool) error {
 	state := revocation.New(pin.Authority.Zone)
 	for _, id := range pin.Denied {
 		state.Denied[id] = true
 	}
 	for _, f := range pin.Floors {
 		state.Floors[revocation.Stream{Kind: f.Kind, Subject: f.Subject}] = f.Minimum
-	}
-	if e.manifest.Mode != 0 && cp.Body.Sequence > 1 && pin.Checkpoint == (w.ID{}) {
-		state.Checkpoint = revocation.Position{Sequence: cp.Body.Sequence - 1, ID: w.ID(cp.Body.Fields.(w.AuthorityCheckpoint).Previous)}
 	}
 	if pin.Checkpoint != (w.ID{}) {
 		seq := pin.Generation
@@ -589,8 +586,14 @@ func (e *evidence) restrictions(pin Pin, cp w.Record, now uint64) error {
 			return err
 		}
 	}
-	if err := state.Apply(e.root, cp, now); err != nil {
-		return err
+	if compacted {
+		if err := state.ApplyCompacted(e.root, cp, uint64(e.manifest.Minimum), now); err != nil {
+			return err
+		}
+	} else {
+		if err := state.Apply(e.root, cp, now); err != nil {
+			return err
+		}
 	}
 	for id, r := range e.records {
 		if r.Body.Kind == 10 && e.manifest.Mode != 0 {
