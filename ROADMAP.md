@@ -198,13 +198,24 @@ Ship production operational tooling, structured telemetry, reproducible tagged s
 
 ### P11 — Compacted authority checkpoints and dynamic `ndx-ipd` operations
 
-- **Milestone and entry conditions** — M6. P10 complete. External qualification: coordinate wire record format and conformance test vectors for compacted authority checkpoints with `NDX-Protocol-docs` (`v3.0-draft`) before finalizing wire serialization.
+- **Milestone and entry conditions** — M6. P10 complete. External qualification: coordinate wire record format and conformance test vectors for compacted authority checkpoints with `NDX-Protocol-docs` (`v3.0-draft`) before finalizing wire serialization. (Verified 2026-12-26 against `ndx-au/NDX-Protocol-docs@49ad019` / pinned `3e30f3b`: `v3.0-draft` already specifies compacted cold sync via cumulative root-signed `AuthorityCheckpoint` + root-signed `NetworkManifest.Minimum` / trusted checkpoint ID anchor; zero new wire record kinds required.)
 - **Outcome and scope** — Eliminate Mode 1/2 scaling cliffs and startup-frozen directory state from Theme B:
   - Implement protocol-aligned compacted `AuthorityCheckpoint` epoch snapshots in `core/`, `enrollment/online.go`, and `directory/state/store.go` so cold sync and reconnecting clients verify history in `O(1)` size and time past 4,096+ generations while preserving cumulative `Denied`, `Floors`, and tombstone proofs (Audit Blocker #2).
   - Derive `snapshot.API.Viewers` dynamically from the active verified `IPNodeRecord` set instead of a static startup `bootstrap.json` map; add authenticated runtime management for short-lived relay handle `Mappings` and admin rotation without restarting `ndx-ipd` (Audit Major #7b).
   - Qualify controlled Mode 2 `etcd/raft` voter replacement (`ConfChange` / static-to-managed membership migration) with documented runbook and backup/restore verification (Audit Gap #1).
 - **Exit gates** — Cold sync test at generation `5,000+` completes in bounded transfer size and latency with full revocation parity against a warm subscriber; enrolling a new device or updating relay handles works live on a running Mode 2 cluster without process restart.
 - **Known-bad control** — A compacted checkpoint omitting any historical `Denied` entry or lowering any stream `Floor` must fail verification with `ROLLBACK`; an unauthenticated or non-viewer SPKI attempting `/v3/stream` or mapping updates must fail with HTTP `403`.
+
+#### Workslice mappings
+
+| Slice ID | Issue | Outcome | Depends on |
+| --- | --- | --- | --- |
+| `P11-S01` | [#25](https://github.com/ndx-au/ndx-ip/issues/25) | Author compacted checkpoint & dynamic `ndx-ipd` operations ADR (`0004`) confirming `v3.0-draft` wire compatibility | — |
+| `P11-S02` | [#26](https://github.com/ndx-au/ndx-ip/issues/26) | Implement `v3.0-draft` compacted `AuthorityCheckpoint` verification in `core/revocation` and `enrollment` | `P11-S01` |
+| `P11-S03` | [#27](https://github.com/ndx-au/ndx-ip/issues/27) | Implement `O(1)` compacted cold-sync serving in `directory/state` and `directory/snapshot` past `5,000+` generations | `P11-S02` |
+| `P11-S04` | [#28](https://github.com/ndx-au/ndx-ip/issues/28) | Derive `snapshot.API.Viewers` dynamically from `IPNodeRecord`s and add runtime relay `Mappings` and admin rotation in `ndx-ipd` | `P11-S03` |
+| `P11-S05` | [#29](https://github.com/ndx-au/ndx-ip/issues/29) | Implement controlled Mode 2 `etcd/raft` voter replacement (`ConfChange`), recovery tests, and operational runbook | `P11-S04` |
+| `P11-S06` | [#30](https://github.com/ndx-au/ndx-ip/issues/30) | Integrated `P11` phase-exit verification, 7-target cross-build gates, and known-bad controls | `P11-S01`, `P11-S02`, `P11-S03`, `P11-S04`, `P11-S05` |
 
 ### P12 — Hot-reloadable `ndx-relay` and live-diffing `overlay/transport`
 

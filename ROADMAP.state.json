@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T01:43:18Z",
+  "reconciled_at": "2026-12-26T01:50:13Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "0655b97287ec589ff8dd7934caf76690b2025d6766201b6d2dc9fd3e84a3cedb",
+  "roadmap_sha256": "751e4201566759f4c08fd4b1008a5a772e493bfe8482855fa00dd5fa5ebdcdb7",
   "phases": {
     "P00": {
       "milestone": "M0",
@@ -444,9 +444,105 @@
     "P11": {
       "milestone": "M6",
       "title": "Compacted authority checkpoints and dynamic ndx-ipd operations",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "required_slices": []
+      "earliest_eligible_slice": "P11-S01",
+      "required_slices": [
+        {
+          "id": "P11-S01",
+          "title": "[P11-S01] Author compacted checkpoint & dynamic ndx-ipd operations ADR (0004) confirming v3.0-draft wire compatibility",
+          "issue_number": 25,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/25",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T01:48:25Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S02",
+          "title": "[P11-S02] Implement v3.0-draft compacted AuthorityCheckpoint verification in core/revocation and enrollment",
+          "issue_number": 26,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/26",
+          "depends_on": [
+            "P11-S01"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T01:48:43Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S03",
+          "title": "[P11-S03] Implement O(1) compacted cold-sync serving in directory/state and directory/snapshot past 5,000+ generations",
+          "issue_number": 27,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/27",
+          "depends_on": [
+            "P11-S02"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T01:48:59Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S04",
+          "title": "[P11-S04] Derive snapshot.API.Viewers dynamically from IPNodeRecords and add runtime relay Mappings and admin rotation in ndx-ipd",
+          "issue_number": 28,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/28",
+          "depends_on": [
+            "P11-S03"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T01:49:16Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S05",
+          "title": "[P11-S05] Implement controlled Mode 2 etcd/raft voter replacement (ConfChange), recovery tests, and operational runbook",
+          "issue_number": 29,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/29",
+          "depends_on": [
+            "P11-S04"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T01:49:34Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P11-S06",
+          "title": "[P11-S06] Integrated P11 phase-exit verification, 7-target cross-build gates, and known-bad controls",
+          "issue_number": 30,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/30",
+          "depends_on": [
+            "P11-S01",
+            "P11-S02",
+            "P11-S03",
+            "P11-S04",
+            "P11-S05"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T01:49:53Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": [],
+      "notes": "Verified upstream ndx-au/NDX-Protocol-docs@49ad019 (pinned 3e30f3b): v3.0-draft already defines compacted cold sync via cumulative root-signed AuthorityCheckpoint + NetworkManifest.Minimum / trusted checkpoint ID anchor with zero wire-format changes required."
     },
     "P12": {
       "milestone": "M6",
