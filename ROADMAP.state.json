@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T00:47:44Z",
+  "reconciled_at": "2026-12-26T01:22:06Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "0655b97287ec589ff8dd7934caf76690b2025d6766201b6d2dc9fd3e84a3cedb",
   "phases": {
@@ -116,9 +116,9 @@
     "P08": {
       "milestone": "M4",
       "title": "Strict PQ WireGuard transport (PQ_STRICT) qualification",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
-      "earliest_eligible_slice": "P08-S01",
+      "earliest_eligible_slice": "P08-S05",
       "required_slices": [
         {
           "id": "P08-S01",
@@ -126,11 +126,13 @@
           "issue_number": 20,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/20",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T00:47:17Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:11Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/20#issuecomment-8081171615"
+          ],
           "blocking_evidence": []
         },
         {
@@ -139,11 +141,13 @@
           "issue_number": 21,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/21",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T00:47:19Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:15Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/21#issuecomment-8081172983"
+          ],
           "blocking_evidence": []
         },
         {
@@ -155,11 +159,13 @@
             "P08-S01",
             "P08-S02"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T00:47:20Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:19Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/22#issuecomment-8081174484"
+          ],
           "blocking_evidence": []
         },
         {
@@ -170,11 +176,13 @@
           "depends_on": [
             "P08-S03"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T00:47:22Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:21:23Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/23#issuecomment-8081176364"
+          ],
           "blocking_evidence": []
         },
         {
@@ -190,9 +198,11 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T00:47:23Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "updated_at": "2026-12-26T01:21:25Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/24#issuecomment-8081177936"
+          ],
           "blocking_evidence": []
         }
       ],
@@ -394,6 +404,7 @@
           "comments_count": 3,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8078246719",
+            "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8078888522",
             "https://github.com/ndx-au/ndx-ip/issues/18#issuecomment-8079933040",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51869065782"
           ],
@@ -417,6 +428,7 @@
           "comments_count": 4,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8078247726",
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8078888840",
             "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8079933767",
             "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8080318479",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51869801500"
