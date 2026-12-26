@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T03:28:36Z",
+  "reconciled_at": "2026-12-26T03:41:30Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "751e4201566759f4c08fd4b1008a5a772e493bfe8482855fa00dd5fa5ebdcdb7",
   "phases": {
@@ -444,9 +444,9 @@
     "P11": {
       "milestone": "M6",
       "title": "Compacted authority checkpoints and dynamic ndx-ipd operations",
-      "status": "in_progress",
-      "complete": false,
-      "earliest_eligible_slice": "P11-S06",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
       "required_slices": [
         {
           "id": "P11-S01",
@@ -547,20 +547,24 @@
             "P11-S04",
             "P11-S05"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T03:28:32Z",
-          "comments_count": 3,
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T03:41:00Z",
+          "comments_count": 4,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8082697448",
             "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8083507170",
-            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654"
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8083716910",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889872308",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51890575958",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51890580686"
           ],
           "blocking_evidence": []
         }
       ],
       "flags": [],
-      "notes": "Fix Pass 1 resolved both Pass 1 findings F01 (#28, P11-S04) and F02 (#26, P11-S02) at e442604b7877a59f419c9e7719c69c45c151a07f (CI Go checks run 51889867654 green). #26 and #28 re-closed as completed with isolated known-bad control evidence; #30 (P11-S06) remains open and phase-fix-P11.md retained for independent ndx-verify-phase P11 Pass 2 review."
+      "notes": "Independently verified PHASE_CLEAN in Pass 2 at 96637cb (implementation e442604); Pass 1 findings F01 (#28, P11-S04) and F02 (#26, P11-S02) verified fixed with isolated known-bad controls and zero races/regressions, phase-fix-P11.md deleted, and #30 (P11-S06) closed as completed."
     },
     "P12": {
       "milestone": "M6",
