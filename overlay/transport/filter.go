@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/overlay/admission"
 	"golang.zx2c4.com/wireguard/tun"
 )
@@ -22,16 +23,97 @@ type state struct {
 // WireGuard source validation. The embedded TCP stack validates TCP sequences.
 type filter struct {
 	tun.Device
-	mu    sync.Mutex
-	table *admission.Table
-	flows map[flow]state
+	mu         sync.Mutex
+	table      *admission.Table
+	flows      map[flow]state
+	pqStrict   bool
+	pqExpires  map[w.ID]time.Time
+	addrToPeer map[netip.Addr]w.ID
+	peerToAddr map[w.ID]netip.Addr
+	clock      func() time.Time
+}
+
+func (f *filter) now() time.Time {
+	if f.clock != nil {
+		return f.clock()
+	}
+	return time.Now()
+}
+
+func (f *filter) indexPeersLocked(t *admission.Table) {
+	if t == nil {
+		f.addrToPeer = nil
+		f.peerToAddr = nil
+		return
+	}
+	peers := t.Peers()
+	f.addrToPeer = make(map[netip.Addr]w.ID, len(peers))
+	f.peerToAddr = make(map[w.ID]netip.Addr, len(peers))
+	for _, p := range peers {
+		f.addrToPeer[p.Address] = p.Device
+		f.peerToAddr[p.Device] = p.Address
+	}
 }
 
 func (f *filter) reset(t *admission.Table) {
+	f.configure(t, t != nil && t.PQStrict())
+}
+
+func (f *filter) configure(t *admission.Table, pqStrict bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.table = t
 	f.flows = make(map[flow]state)
+	f.pqStrict = t != nil && pqStrict
+	f.pqExpires = make(map[w.ID]time.Time)
+	f.indexPeersLocked(t)
+}
+
+func (f *filter) setPQStrict(strict bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pqStrict = strict
+	if !strict {
+		return
+	}
+	now := f.now()
+	for k := range f.flows {
+		clientPeer, okC := f.addrToPeer[k.client.Addr()]
+		serverPeer, okS := f.addrToPeer[k.server.Addr()]
+		if (okC && !f.peerPSKReadyLocked(clientPeer, now)) || (okS && !f.peerPSKReadyLocked(serverPeer, now)) {
+			delete(f.flows, k)
+		}
+	}
+}
+
+func (f *filter) setPeerPSK(peer w.ID, expires time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pqExpires == nil {
+		f.pqExpires = make(map[w.ID]time.Time)
+	}
+	f.pqExpires[peer] = expires
+}
+
+func (f *filter) clearPeerPSK(peer w.ID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.pqExpires, peer)
+	if addr, ok := f.peerToAddr[peer]; ok {
+		for k := range f.flows {
+			if k.client.Addr() == addr || k.server.Addr() == addr {
+				delete(f.flows, k)
+			}
+		}
+	}
+}
+
+func (f *filter) peerPSKReadyLocked(peer w.ID, now time.Time) bool {
+	if !f.pqStrict {
+		return true
+	}
+	exp, ok := f.pqExpires[peer]
+	return ok && now.Before(exp)
 }
 
 func (f *filter) allow(p []byte, inbound bool) bool {
@@ -43,9 +125,21 @@ func (f *filter) allow(p []byte, inbound bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t := f.table
-	now := time.Now()
+	now := f.now()
 	if t == nil || t.Current(uint64(now.Unix())) != nil || inbound != (dst.Addr() == t.Local().Address) || inbound == (src.Addr() == t.Local().Address) {
 		return false
+	}
+	if f.pqStrict {
+		remoteAddr := dst.Addr()
+		if inbound {
+			remoteAddr = src.Addr()
+		}
+		peer, ok := f.addrToPeer[remoteAddr]
+		if !ok || !f.peerPSKReadyLocked(peer, now) {
+			delete(f.flows, flow{src, dst})
+			delete(f.flows, flow{dst, src})
+			return false
+		}
 	}
 	k := flow{src, dst}
 	flags := p[53]
