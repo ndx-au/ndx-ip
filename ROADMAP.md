@@ -227,6 +227,17 @@ Ship production operational tooling, structured telemetry, reproducible tagged s
 - **Exit gates** — Live `ndx-relay` cert rotation and `SIGHUP` trust update revoke a targeted peer and admit a new peer without dropping unaffected relayed tunnels; SIGTERM transmits `DRAIN` frames before closing sockets; generation bump revoking Peer B leaves Peer A's active HTTP/2 stream uninterrupted while terminating Peer B immediately.
 - **Known-bad control** — Triggering a generation bump that revokes Peer B must still terminate Peer B's active stream immediately (proving peer diffing never leaks revoked sessions); rotating `ndx-relay` with a mismatched SPKI cert or invalid trust JSON must leave the valid active pair/trust intact and fail closed.
 
+#### Workslice mappings
+
+| Slice ID | Issue | Outcome | Depends on |
+| --- | --- | --- | --- |
+| `P12-S01` | [#31](https://github.com/ndx-au/ndx-ip/issues/31) | Extract `internal/tlsreload` and add hot-reloadable TLS, `SIGHUP` trust reload, graceful `Drain` flush, and authenticated `/diagnostics` to `ndx-relay` | — |
+| `P12-S02` | [#32](https://github.com/ndx-au/ndx-ip/issues/32) | Add `HybridBind` `UpsertPeer`/`RemovePeer`, authenticated direct endpoint refresh/discovery, and hardened forged-UDP checks | `P12-S01` |
+| `P12-S03` | [#33](https://github.com/ndx-au/ndx-ip/issues/33) | Implement `Engine.SetEndpoints`, live per-peer/flow/session diffing on generation bumps (preserving `PQ_STRICT`), and safe `Engine.Close` teardown | — |
+| `P12-S04` | [#34](https://github.com/ndx-au/ndx-ip/issues/34) | Wire dynamic Mode 1/2 peer and relay endpoints from verified views in `cmd/ndx-netd` | `P12-S02`, `P12-S03` |
+| `P12-S05` | [#35](https://github.com/ndx-au/ndx-ip/issues/35) | Add bounded per-`(capability, generation)` HTTP/2 connection pooling in `broker.Server` with strict isolation and immediate eviction | `P12-S03` |
+| `P12-S06` | [#36](https://github.com/ndx-au/ndx-ip/issues/36) | Integrated `P12` phase-exit verification, 7-target cross-build gates, and known-bad controls | `P12-S01`, `P12-S02`, `P12-S03`, `P12-S04`, `P12-S05` |
+
 ### P13 — Structured observability, reproducible releases, and thin broker SDKs
 
 - **Milestone and entry conditions** — M7. P08, P11, and P12 complete. External qualification: multi-host NAT environment, two-account separate-UID Unix host, and native OpenBSD/FreeBSD/macOS test hosts.

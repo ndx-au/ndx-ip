@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T03:41:30Z",
+  "reconciled_at": "2026-12-26T03:46:29Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "751e4201566759f4c08fd4b1008a5a772e493bfe8482855fa00dd5fa5ebdcdb7",
+  "roadmap_sha256": "5a51393a5688f6897d339152c81e1b8ccb555eddd1053b1c8f21a01e988d6a27",
   "phases": {
     "P00": {
       "milestone": "M0",
@@ -569,9 +569,104 @@
     "P12": {
       "milestone": "M6",
       "title": "Hot-reloadable ndx-relay and live-diffing overlay/transport",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "required_slices": []
+      "earliest_eligible_slice": "P12-S01",
+      "required_slices": [
+        {
+          "id": "P12-S01",
+          "title": "[P12-S01] Extract internal/tlsreload and add hot-reloadable TLS, SIGHUP trust reload, graceful Drain flush, and authenticated /diagnostics to ndx-relay",
+          "issue_number": 31,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/31",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T03:45:54Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S02",
+          "title": "[P12-S02] Add HybridBind UpsertPeer/RemovePeer, authenticated direct endpoint refresh/discovery, and hardened forged-UDP checks",
+          "issue_number": 32,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/32",
+          "depends_on": [
+            "P12-S01"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T03:45:56Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S03",
+          "title": "[P12-S03] Implement Engine.SetEndpoints, live per-peer/flow/session diffing on generation bumps (preserving PQ_STRICT), and safe Engine.Close teardown",
+          "issue_number": 33,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/33",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T03:45:57Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S04",
+          "title": "[P12-S04] Wire dynamic Mode 1/2 peer and relay endpoints from verified views in cmd/ndx-netd",
+          "issue_number": 34,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/34",
+          "depends_on": [
+            "P12-S02",
+            "P12-S03"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T03:45:59Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S05",
+          "title": "[P12-S05] Add bounded per-(capability, generation) HTTP/2 connection pooling in broker.Server with strict isolation and immediate eviction",
+          "issue_number": 35,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/35",
+          "depends_on": [
+            "P12-S03"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T03:46:00Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P12-S06",
+          "title": "[P12-S06] Integrated P12 phase-exit verification, 7-target cross-build gates, and known-bad controls",
+          "issue_number": 36,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/36",
+          "depends_on": [
+            "P12-S01",
+            "P12-S02",
+            "P12-S03",
+            "P12-S04",
+            "P12-S05"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T03:46:01Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": [],
+      "notes": "Composed 6 workslices (#31-#36); P12-S01 is the earliest eligible slice (P12-S03 is also unblocked on disjoint overlay/transport packages)."
     },
     "P13": {
       "milestone": "M7",
