@@ -72,7 +72,7 @@ Both `ApplyBundle` and `ApplyView` terminate active connections to the revoked p
 ## Procedure 3: Respond to device clone quarantine (`EQUIVOCATION`)
 
 When two nodes present conflicting `DeviceIncarnation` records for the same `ndi:` identity at the same epoch, `ndx-ip` returns `EQUIVOCATION` and sets `Pin.Quarantined = true`.
-`Engine.ApplyBundle` persists the quarantined pin with conflict evidence and refuses further activations.
+Both `Engine.ApplyBundle` (Mode 0) and `Engine.ApplyView` (Mode 1/2) persist the quarantined pin with conflict evidence, block active traffic, and refuse further activations until operator recovery.
 
 <!-- ndx-ste-mode: procedure -->
 
@@ -114,5 +114,7 @@ Before you approve a production deployment, make sure automated tests cover thes
 - Unauthorized third peer fails WireGuard and service admission.
 - Provider attempting reverse initiation to a client fails with `DENIED`.
 - Applying a lower bundle generation fails with `ROLLBACK`.
-- Applying a conflicting incarnation sets `Quarantined = true` and fails with `EQUIVOCATION`.
-- Calling an expired view fails `Lookup` and `Dial` with `STALE` even while positive DNS `Discover` stays within `DNSStaleGrace`.
+- Applying a conflicting incarnation sets `Quarantined = true`, persists the pin, and fails closed with `EQUIVOCATION` in both Mode 0 (`ApplyBundle`) and Mode 1/2 (`ApplyView`).
+- Calling an expired view fails `Lookup` and `Dial` with `STALE` even while positive DNS `Discover` stays within `DNSStaleGrace` (capped at `300s`).
+- In `PQ_STRICT` (`Profile 2`) zones, missing, zero, or expired PQ-PSKs fail closed and downgrading to Profile 1 returns `POLICY`.
+- Updating `ndx-relay` via `SIGHUP` with a revoked peer drops that peer immediately (`DENIED: relay` on reconnect) while unaffected tunnels continue serving traffic, and `SIGTERM` flushes `DRAIN` frames before closing sockets.

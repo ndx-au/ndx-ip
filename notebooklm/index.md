@@ -17,6 +17,7 @@ okf_version: "0.2"
 # Playbook
 
 * [Security and recovery playbook](../docs/security-recovery-playbook.md) - Operate 2-of-3 root recovery, live peer revocation, clone quarantine response, and forward-only rollback safely.
+* [External Qualification Drills](../docs/qualification-drills.md) - Operator runbook for executing separate-UID broker isolation, multi-host NAT relay traversal, and native OpenBSD/FreeBSD/macOS qualification drills.
 
 # Reference
 
@@ -26,6 +27,8 @@ okf_version: "0.2"
 
 * [Relay authentication and endpoint identity](../docs/decisions/0001-relay-bind.md)
 * [Directory publication and recovery](../docs/decisions/0002-directory-publication.md)
+* [Strict post-quantum WireGuard transport (PQ_STRICT)](../docs/decisions/0003-pq-strict-transport.md)
+* [Compacted authority checkpoints and dynamic `ndx-ipd` operations](../docs/decisions/0004-compacted-checkpoints-and-dynamic-directory.md)
 
 # Generated
 

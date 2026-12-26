@@ -51,6 +51,9 @@ readelf -d ./bin/ndxctl
 `readelf -d` prints `There is no dynamic section in this file.` for a static binary.
 This binary runs as an unprivileged user on minimal Linux images such as Alpine.
 
+To produce byte-reproducible archives and `SHA256SUMS` across all 7 release targets (`linux/{amd64,arm64}`, `openbsd/{amd64,arm64}`, `freebsd/{amd64,arm64}`, `darwin/arm64`) with `-ldflags -X` version stamping, run `tools/release.sh --version v0.1.0-alpha.1 --out-dir ./dist --verify`.
+Hardened systemd, OpenBSD `rc.d`, and FreeBSD `rc.d` service templates live under [`deploy/`](../deploy/README.md).
+
 ## Run the Mode 0 proving demo
 
 <!-- ndx-ste-mode: procedure -->

@@ -245,10 +245,16 @@ func callHealth(ctx context.Context, engine *transport.Engine) (string, error) {
 }
 ```
 
-## Step 5: Apply live revocation bundles
+## Step 5: Apply live revocation bundles and endpoint updates
 
-When an operator revokes a compromised peer and publishes generation `N+1`, call `engine.ApplyBundle(nextBundle)`.
-`ApplyBundle` blocks traffic, closes every active session from the old generation, persists the updated trust pin, and activates only surviving peers.
+When an operator revokes a compromised peer or rotates records and publishes generation `N+1`, call `engine.ApplyBundle(nextBundle)`.
+`ApplyBundle` persists the updated trust pin before activation and diffs the active WireGuard peers, packet-filter flows, and TLS sessions:
+
+- Unaffected peers and active HTTP/2 streams survive unrelated generation bumps without dropping.
+- Revoked or modified peers and removed flows are terminated immediately before the replacement table takes effect.
+- If the local device itself is revoked (`REVOKED`), `ApplyBundle` (and online `ApplyView`) tears down active sessions, persists the updated pin, and blocks traffic fail-closed.
+
+To update remote WireGuard endpoints dynamically without restarting the engine (for example, when Mode 1/2 views publish new endpoints or relay handles), call `engine.SetEndpoints(endpoints)`.
 
 ```go
 if err := serverEngine.ApplyBundle(nextBundle); err != nil {
@@ -257,7 +263,17 @@ if err := serverEngine.ApplyBundle(nextBundle); err != nil {
 ```
 
 If a peer replays an older bundle, `ApplyBundle` rejects it with `ROLLBACK`.
-If a bundle contains conflicting device incarnations, `ApplyBundle` sets `Pin.Quarantined = true`, persists the evidence, and refuses future updates until operator recovery.
+If a bundle contains conflicting device incarnations, `ApplyBundle` (and online `ApplyView`) sets `Pin.Quarantined = true`, persists the evidence, blocks active traffic, and refuses future updates until operator recovery.
+
+## Strict post-quantum WireGuard (`PQ_STRICT`, Profile 2)
+
+For high-assurance deployments that require post-quantum protection at the WireGuard handshake layer in addition to hybrid PQ TLS 1.3, enable `NetworkManifest.Profile == 2` (`wire.ProfilePQStrict`) and configure `transport.Config.PQPSK`:
+
+- `transport.PQPSKProvider` supplies per-peer 32-byte post-quantum preshared keys with monotonic epochs (`PeerPQPSK`) and live rotation via `Watch`.
+- `transport.RosenpassFileProvider` reads atomic Rosenpass-exchanged PSK files in pure Go (`CGO_ENABLED=0`) with zero external cryptographic dependencies.
+- `Engine` enforces fail-closed behavior in `PQ_STRICT` mode: missing, zero, or stale PQ-PSKs block peer admission and drop packets until a fresh key arrives; downgrading a pinned `PQ_STRICT` network to Profile 1 fails closed with `POLICY`.
+
+Read [ADR 0003](decisions/0003-pq-strict-transport.md) for the `PQ_STRICT` architecture and external provider qualification rationale.
 
 ## NDX Sentinel pattern
 

@@ -43,7 +43,8 @@ func buildInitialOnlineSet(netw *enrollment.Network, mode w.Mode) ([][]byte, err
 }
 ```
 
-Package the resulting records with the `enrollment.Pin` (`OnlineMode: 1` or `2`), `DirectorySeed`, PEM `CA`, `Admins` SPKI hex digests, `Viewers` map (`SPKI -> ndi:`), and optional `DNSViewer` into `bootstrap.json`.
+Package the resulting records with the `enrollment.Pin` (`OnlineMode: 1` or `2`), `DirectorySeed`, PEM `CA`, `Admins` SPKI hex digests, optional `Viewers` map (`SPKI -> ndi:`), and optional `DNSViewer` into `bootstrap.json`.
+Store `bootstrap.json` with mode `0600` owned by the `ndx-ipd` daemon UID; `ndx-ipd` enforces `0600` permissions, owner-UID checks, and strict JSON (`DisallowUnknownFields`) before opening durable storage.
 See [`cmd/ndx-ipd/README.md`](../cmd/ndx-ipd/README.md) for the exact JSON field schema.
 
 ## Step 2: Run Mode 1 standalone ndx-ipd
@@ -72,10 +73,12 @@ mkdir -m 0700 /var/lib/ndx-ipd
 <!-- ndx-ste-mode: description -->
 
 Omit `--dns-listen` when you do not need a local DNS listener.
+Pass `--log-format <text|json>` and `--log-level <debug|info|warn|error>` to configure structured `log/slog` output.
 Every HTTP/2 connection to `ndx-ipd` requires mutual TLS 1.3 with `X25519MLKEM768` or `SecP384r1MLKEM1024`.
-`ndx-ipd` validates bootstrap roles and signing identity before opening durable storage.
-Server, client, and voter TLS certificates reload atomically on new handshakes via `ReloadingTLS` while preserving the provisioned SPKI.
-Authorized callers query `GET /v3/diagnostics` for directory lifecycle metadata.
+`ndx-ipd` validates bootstrap permissions (`0600`, owner UID), strict JSON fields, roles, and signing identity before opening durable storage.
+Server, client, and voter TLS certificates reload atomically on new handshakes via `internal/tlsreload` while preserving the provisioned SPKI.
+Authorized callers query `GET /v3/diagnostics` for directory lifecycle metadata and `GET /v3/metrics` for Prometheus `0.0.4` metrics (`ndx_ipd_generation`, `ndx_ipd_raft_leader_id`, `ndx_ipd_raft_applied_index`, `ndx_ipd_active_streams`, and TLS expiry gauges).
+For long-lived clusters past `5,000+` generations, compacted dual-root-signed `AuthorityCheckpoint` epochs keep cold sync `O(1)` in history length while preserving every cumulative `Denied` entry, `Floor`, and tombstone proof (see [ADR 0004](decisions/0004-compacted-checkpoints-and-dynamic-directory.md)).
 
 ## Step 3: Run a Mode 2 three-node Raft cluster
 
@@ -146,7 +149,8 @@ func followDirectory(
 ```
 
 For renewals within the same generation (`PeerView` refresh without graph changes), `Engine.ApplyView` preserves existing connections.
-When a generation advances (such as a peer revocation), `ApplyView` persists the new trust pin, drops obsolete sessions, and activates the replacement peer table.
+When a generation advances (such as a peer revocation), `ApplyView` persists the new trust pin and diffs active peers, flows, and sessions so unaffected peers stay connected while revoked or modified peers terminate immediately.
+If online equivocation (`EQUIVOCATION`) or local-device revocation (`REVOKED`) occurs, `ApplyView` persists the quarantined or revoked pin and blocks traffic fail-closed.
 For multi-endpoint Mode 2 failover, wrap `snapshot.Follow` with `snapshot.Supervisor` using a fixed `Streams` list, a persisted `MinimumGeneration` floor, and 50-second stall detection.
 Terminal trust, revocation, rollback, or quarantine errors stop the supervisor without retry.
 

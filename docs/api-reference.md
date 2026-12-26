@@ -29,10 +29,14 @@ This reference documents the public Go packages, CBOR wire record kinds, determi
 | `overlay/admission` | Immutable viewer-scoped peer and service admission tables | Standard library only |
 | `overlay/resolver` | Local `<node>.<site>.ndx.internal` `Lookup` and `Discover` | Standard library only |
 | `overlay/service` | `Overlay`, `Listener`, `ServiceRef`, `PeerIdentity`, `VerifiedService` | Standard library only |
-| `overlay/transport` | Pure-Go `Engine`, packet filter, mandatory hybrid PQ TLS 1.3 | `golang.zx2c4.com/wireguard` (`gvisor/netstack`) |
-| `relay` | Encrypted WSS `Server`, `Client` (proactive grant renewal), and `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
-| `directory/*` | `bbolt` archive, `etcd/raft` Mode 2, `ReloadingTLS`, `snapshot.Supervisor`, `/v3/*`, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
-| `broker` | `AF_UNIX` `0600` (`SO_PEERCRED` / `LOCAL_PEERCRED`), `/broker/v1/diagnostics` | Standard library only |
+| `overlay/transport` | Pure-Go `Engine`, packet filter, live peer/flow diffing, `PQ_STRICT` (`PQPSKProvider` / `RosenpassFileProvider`), mandatory hybrid PQ TLS 1.3 | `golang.zx2c4.com/wireguard` (`gvisor/netstack`) |
+| `relay` | Encrypted WSS `Server` (pre-compiled `Trust`, `DrainAndWait`), `Client` (proactive grant renewal), and dynamic `HybridBind` | `github.com/coder/websocket`, `wireguard/conn` |
+| `directory/*` | `bbolt` archive (`O(1)` compacted cold sync), `etcd/raft` Mode 2 (`ConfChange` voter replacement), `snapshot.Supervisor`, `/v3/*`, `miekg/dns` | `etcd/raft/v3`, `bbolt`, `miekg/dns`, `protobuf` |
+| `broker` | `AF_UNIX` `0600` (`SO_PEERCRED` / `LOCAL_PEERCRED`), bounded per-`(capability, generation)` HTTP/2 pool, `/broker/v1/*` | Standard library only |
+| `ingress/phc` | Authenticated `PNX1` binary-framed HTTP ingress codec and verification | Standard library only |
+| `internal/telemetry` | Pure-stdlib `log/slog` configuration and Prometheus `0.0.4` metrics renderer | Standard library only |
+| `internal/tlsreload` | Atomic SPKI-pinned PEM certificate hot reloader shared across daemons | Standard library only |
+| `sdk/python`, `sdk/typescript` | Zero-dependency thin `/broker/v1/` and `PNX1` client SDKs verified against pinned protocol vectors | Zero third-party runtime deps |
 
 `core/*` packages never import `overlay/*`, `relay`, `directory/*`, `enrollment`, or `cmd/*`.
 `overlay/*` packages never import `relay`, `directory/*`, or `cmd/*`.
@@ -113,12 +117,13 @@ type Overlay interface {
 
 Both `*transport.Engine` (embedded mode) and `*broker.Client` (out-of-process broker mode) satisfy `service.Overlay`.
 For raw byte-transparent TCP protocols (such as PostgreSQL via `ndx-pg`), `*transport.Engine` also exposes `DialStream` and `ListenStream` using ALPN `transport.StreamALPN` (`ndx-stream-v1`) with strict isolation from HTTP/2 (`h2`).
+`*transport.Engine` additionally exposes `SetEndpoints` for live endpoint updates and supports `wire.ProfilePQStrict` (`Profile == 2`) through `transport.PQPSKProvider` and the pure-Go `transport.RosenpassFileProvider`.
 
 ## CLI command summary
 
 | Binary | Primary commands and flags |
 |---|---|
-| `ndxctl` | `[-dir PATH] init [--recovery]`, `site create <label> <subnet>`, `enroll <site> <node>`, `grant <client> <provider>`, `bundle build`, `bundle verify <file>`, `recover <share1> <share2>`, `demo [--pipes]` |
-| `ndx-ipd` | `--version`, `serve --mode <1\|2> --data-dir PATH --listen ADDR [--dns-listen ADDR] --tls-cert FILE --tls-key FILE --bootstrap FILE [--raft-id N --raft-peers LIST]` |
-| `ndx-relay` | `--version`, `serve --listen ADDR --tls-cert FILE --tls-key FILE --pin HEX --network HEX --trust FILE` |
-| `ndx-netd` | `--version`, `serve --socket PATH --uid N --state FILE [--bundle FILE]` |
+| `ndxctl` | `--version`, `[-dir PATH] init [--recovery]`, `site create <label> <subnet>`, `enroll <site> <node>`, `grant <client> <provider>`, `bundle build`, `bundle verify <file>`, `recover <share1> <share2>`, `demo [--pipes]` |
+| `ndx-ipd` | `--version`, `serve --mode <1\|2> --data-dir PATH --listen ADDR [--dns-listen ADDR] --tls-cert FILE --tls-key FILE --bootstrap FILE [--raft-id N --raft-peers LIST] [--raft-join] [--log-format text\|json] [--log-level LEVEL]` (`GET /v3/view`, `GET /v3/stream`, `GET /v3/diagnostics`, `GET /v3/metrics`, `POST /v3/records`, `POST /v3/rollback`, `POST /v3/mappings`, `POST /v3/admins`, `POST /v3/voters`) |
+| `ndx-relay` | `--version`, `serve --listen ADDR --tls-cert FILE --tls-key FILE --pin HEX --network HEX --trust FILE [--max-connections N] [--diagnostics-spki HEX] [--diagnostics-ca FILE] [--log-format text\|json] [--log-level LEVEL]` (`WSS /v1/relay`, `GET /diagnostics`, `GET /metrics`, `SIGHUP` trust reload, `SIGTERM` graceful drain) |
+| `ndx-netd` | `--version`, `serve --socket PATH --uid N --state FILE [--bundle FILE] [--ingress FILE] [--metrics-listen ADDR] [--log-format text\|json] [--log-level LEVEL]` (`/broker/v1/{identity,diagnostics,metrics,resolve,verify,call}`) |
