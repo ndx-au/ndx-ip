@@ -38,6 +38,7 @@ type Client struct {
 	retry           time.Time
 	stop            context.CancelFunc
 	renewals        uint64
+	renewalFailures uint64
 	lastError       string
 	device, network w.ID
 }
@@ -334,15 +335,15 @@ func (c *Client) handleFrame(ws *websocket.Conn, f w.RelayFrame) (w.Nonce, []byt
 }
 
 type Diagnostics struct {
-	Connected                  bool
-	GrantExpiresUnix, Renewals uint64
-	LastError                  string
+	Connected                                   bool
+	GrantExpiresUnix, Renewals, RenewalFailures uint64
+	LastError                                   string
 }
 
 func (c *Client) Diagnostics() Diagnostics {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Diagnostics{Connected: c.ws != nil && unix() < c.expires, GrantExpiresUnix: c.expires, Renewals: c.renewals, LastError: c.lastError}
+	return Diagnostics{Connected: c.ws != nil && unix() < c.expires, GrantExpiresUnix: c.expires, Renewals: c.renewals, RenewalFailures: c.renewalFailures, LastError: c.lastError}
 }
 
 // Authenticate a replacement without blocking reads or writes on the live
@@ -385,6 +386,7 @@ func (c *Client) renew(ctx context.Context, ws *websocket.Conn, end uint64) {
 				ws, end = next.ws, next.expires
 				break
 			}
+			c.renewalFailures++
 			c.lastError = "relay renewal failed"
 			c.mu.Unlock()
 			remaining := time.Until(expiry)

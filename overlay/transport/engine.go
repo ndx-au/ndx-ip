@@ -52,33 +52,34 @@ type pqPeerState struct {
 }
 
 type Engine struct {
-	mu               sync.Mutex
-	ioMu             sync.RWMutex
-	closing          atomic.Bool
-	pin              enrollment.Pin
-	persist          func(enrollment.Pin) error
-	local            admission.Peer
-	endpoints        map[w.ID]netip.AddrPort
-	cert             *certificateProvider
-	dev              *device.Device
-	stack            *netstack.Net
-	gate             *filter
-	table            *admission.Table
-	lifetime         context.Context
-	invalidate       context.CancelFunc
-	sessions         map[*tracked]w.ID
-	listeners        map[*listener]struct{}
-	timer            *time.Timer
-	closed           bool
-	handshakeTimeout time.Duration
-	pqStrict         bool
-	pqProvider       PQPSKProvider
-	pqActive         bool
-	pqGen            uint64
-	pqPeers          map[w.ID]*pqPeerState
-	pqCancel         context.CancelFunc
-	pqWG             sync.WaitGroup
-	pqClock          func() time.Time
+	mu                sync.Mutex
+	ioMu              sync.RWMutex
+	closing           atomic.Bool
+	pin               enrollment.Pin
+	persist           func(enrollment.Pin) error
+	local             admission.Peer
+	endpoints         map[w.ID]netip.AddrPort
+	cert              *certificateProvider
+	dev               *device.Device
+	stack             *netstack.Net
+	gate              *filter
+	table             *admission.Table
+	lifetime          context.Context
+	invalidate        context.CancelFunc
+	sessions          map[*tracked]w.ID
+	listeners         map[*listener]struct{}
+	timer             *time.Timer
+	closed            bool
+	handshakeTimeout  time.Duration
+	handshakeFailures atomic.Uint64
+	pqStrict          bool
+	pqProvider        PQPSKProvider
+	pqActive          bool
+	pqGen             uint64
+	pqPeers           map[w.ID]*pqPeerState
+	pqCancel          context.CancelFunc
+	pqWG              sync.WaitGroup
+	pqClock           func() time.Time
 }
 
 var _ service.Overlay = (*Engine)(nil)
@@ -779,6 +780,10 @@ func (e *Engine) Close() error {
 
 var unavailable = w.Fail(w.UNAVAILABLE, "inactive overlay")
 
+// HandshakeFailures returns the cumulative count of failed TLS or capability
+// verification handshakes on this overlay engine.
+func (e *Engine) HandshakeFailures() uint64 { return e.handshakeFailures.Load() }
+
 func (e *Engine) Identity() (service.PeerIdentity, error) {
 	t := e.Snapshot()
 	if t == nil {
@@ -876,6 +881,7 @@ func (e *Engine) secureTracked(ctx context.Context, raw net.Conn, lifetime conte
 	}
 	stream, err := handshakeWithTimeout(ctx, c, cfg, server, timeout)
 	if err != nil {
+		e.handshakeFailures.Add(1)
 		c.Close()
 		return nil, nil, err
 	}
@@ -897,6 +903,7 @@ func (e *Engine) secureTracked(ctx context.Context, raw net.Conn, lifetime conte
 	}
 	e.mu.Unlock()
 	if err != nil {
+		e.handshakeFailures.Add(1)
 		c.Close()
 		return nil, nil, err
 	}

@@ -94,6 +94,7 @@ type Node struct {
 	store          *state.Store
 	link           Transport
 	applied        uint64
+	appliedIdx     atomic.Uint64
 	reads          []raft.ReadState
 	floorTarget    uint64
 	floorTerm      uint64
@@ -210,6 +211,14 @@ func (n *Node) syncTransportPeers() {
 	}
 }
 
+func (n *Node) setApplied(idx uint64) {
+	n.applied = idx
+	n.appliedIdx.Store(idx)
+}
+
+// AppliedIndex returns the latest Raft log index applied to the state store.
+func (n *Node) AppliedIndex() uint64 { return n.appliedIdx.Load() }
+
 func (n *Node) restore(tx *bolt.Tx) error {
 	b, err := tx.CreateBucketIfNotExists(meta)
 	if err != nil {
@@ -287,7 +296,7 @@ func (n *Node) restore(tx *bolt.Tx) error {
 		if k, _ := log.Cursor().First(); k != nil || h.GetCommit() != 0 || h.GetTerm() != 0 {
 			return broken
 		}
-		n.applied = 0
+		n.setApplied(0)
 		return nil
 	}
 	snapCS := pb.EnsureConfState(snap.GetMetadata().GetConfState())
@@ -297,7 +306,7 @@ func (n *Node) restore(tx *bolt.Tx) error {
 	sortedVoters := slices.Clone(snapCS.Voters)
 	slices.Sort(sortedVoters)
 	n.voters = sortedVoters
-	n.applied = snap.Metadata.GetIndex()
+	n.setApplied(snap.Metadata.GetIndex())
 
 	// The applied snapshot can be ahead of the retained log boundary.
 	// Legacy databases without an explicit "base" key have the original bootstrap boundary at (1,1).
@@ -586,7 +595,7 @@ func (n *Node) ready(rd raft.Ready) error {
 		if err := n.mem.ApplySnapshot(rd.Snapshot); err != nil {
 			return err
 		}
-		n.applied = rd.Snapshot.GetMetadata().GetIndex()
+		n.setApplied(rd.Snapshot.GetMetadata().GetIndex())
 		cs := pb.EnsureConfState(rd.Snapshot.GetMetadata().GetConfState())
 		sorted := slices.Clone(cs.Voters)
 		slices.Sort(sorted)
@@ -652,7 +661,7 @@ func (n *Node) ready(rd raft.Ready) error {
 					}
 				}
 			}
-			n.applied = e.GetIndex()
+			n.setApplied(e.GetIndex())
 			snap, err := n.mem.CreateSnapshot(n.applied, &pb.ConfState{Voters: n.Voters()}, number(n.store.Generation()))
 			if err != nil {
 				return err
@@ -741,7 +750,7 @@ func (n *Node) ready(rd raft.Ready) error {
 			if !appliedChange {
 				n.r.ApplyConfChange(&pb.ConfChange{})
 			}
-			n.applied = e.GetIndex()
+			n.setApplied(e.GetIndex())
 			snap, err := n.mem.CreateSnapshot(n.applied, &pb.ConfState{Voters: n.Voters()}, number(n.store.Generation()))
 			if err != nil {
 				return err

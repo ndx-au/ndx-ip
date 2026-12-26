@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/ndx-au/ndx-ip/directory/snapshot"
 	"github.com/ndx-au/ndx-ip/enrollment"
 	"github.com/ndx-au/ndx-ip/ingress"
+	"github.com/ndx-au/ndx-ip/internal/telemetry"
 	"github.com/ndx-au/ndx-ip/internal/version"
 	"github.com/ndx-au/ndx-ip/overlay/admission"
 	"github.com/ndx-au/ndx-ip/overlay/transport"
@@ -277,12 +280,38 @@ func main() {
 	}
 }
 
+var errNonLoopbackMetrics = errors.New("metrics-listen must specify a loopback IP address")
+
+func validateLoopbackAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errNonLoopbackMetrics
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return errNonLoopbackMetrics
+	}
+	if _, err := strconv.ParseUint(portStr, 10, 16); err != nil {
+		return errNonLoopbackMetrics
+	}
+	return nil
+}
+
+type runOpts struct {
+	logOut          io.Writer
+	onMetricsListen func(net.Addr)
+}
+
 func run(ctx context.Context, args []string) error {
+	return runWith(ctx, args, runOpts{logOut: os.Stderr})
+}
+
+func runWith(ctx context.Context, args []string, opts runOpts) error {
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Println("ndx-netd", version.Version)
 		return nil
 	}
-	usage := errors.New("use serve --state FILE [--bundle FILE] [--socket PATH [--uid UID]] [--ingress FILE]")
+	usage := errors.New("use serve --state FILE [--bundle FILE] [--socket PATH [--uid UID]] [--ingress FILE] [--metrics-listen LOOPBACK:PORT] [--log-format text|json] [--log-level debug|info|warn|error]")
 	if len(args) == 0 || args[0] != "serve" {
 		return usage
 	}
@@ -292,8 +321,24 @@ func run(ctx context.Context, args []string) error {
 	path := flags.String("state", "", "private device state")
 	bundle := flags.String("bundle", "", "signed Mode 0 bundle")
 	uid := flags.Int("uid", os.Geteuid(), "authorized client UID")
+	metricsListen := flags.String("metrics-listen", "", "optional loopback-only Prometheus HTTP address (disabled by default)")
+	logFormat, logLevel := telemetry.AddLogFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	logger, err := telemetry.NewLogger(telemetry.LogConfig{
+		Format: *logFormat,
+		Level:  *logLevel,
+		Daemon: "ndx-netd",
+		Output: opts.logOut,
+	})
+	if err != nil {
+		return err
+	}
+	if *metricsListen != "" {
+		if err := validateLoopbackAddr(*metricsListen); err != nil {
+			return err
+		}
 	}
 	if *path == "" || (*socket == "" && *ingressFile == "") || flags.NArg() != 0 {
 		return usage
@@ -369,6 +414,10 @@ func run(ctx context.Context, args []string) error {
 	}
 	var lifecycle managed
 	lifecycle.relay, _ = cfg.Bind.(*relay.HybridBind)
+	lifecycle.logger = logger
+	lifecycle.metricsListen = *metricsListen
+	lifecycle.onMetricsListen = opts.onMetricsListen
+	logger.Info("netd starting", slog.String("device_id", s.DeviceID), slog.Uint64("mode", uint64(s.Pin.OnlineMode)), slog.Bool("relay_enabled", s.RelayURL != ""), slog.Bool("metrics_http", *metricsListen != ""))
 	serve := func(ctx context.Context, e *transport.Engine) error {
 		return lifecycle.serveServices(ctx, e, *socket, *uid, routes)
 	}
@@ -379,18 +428,45 @@ func run(ctx context.Context, args []string) error {
 		}
 		e, err := transport.Open(cfg, data)
 		if err != nil {
+			logger.Error("initial bundle load failed", slog.String("error", err.Error()))
 			return err
 		}
 		defer e.Close()
-		return serve(ctx, e)
+		if t := e.Snapshot(); t != nil {
+			logger.Info("initial view loaded", slog.Uint64("generation", t.Generation()), slog.Int("peers", len(t.Peers())))
+		}
+		err = serve(ctx, e)
+		logger.Info("netd shutting down")
+		return err
 	}
-	return lifecycle.followStream(ctx, s, cfg, serve, nil, time.After)
+	err = lifecycle.followStream(ctx, s, cfg, serve, nil, time.After)
+	if err != nil {
+		logger.Error("netd stopped with error", slog.String("error", err.Error()))
+	} else {
+		logger.Info("netd shutting down")
+	}
+	return err
 }
 
 type managed struct {
-	supervisor snapshot.Supervisor
-	certs      *consensus.Certificates
-	relay      *relay.HybridBind
+	supervisor      snapshot.Supervisor
+	certs           *consensus.Certificates
+	relay           *relay.HybridBind
+	logger          *slog.Logger
+	metricsListen   string
+	onMetricsListen func(net.Addr)
+}
+
+func (m *managed) logInfo(msg string, attrs ...any) {
+	if m.logger != nil {
+		m.logger.Info(msg, attrs...)
+	}
+}
+
+func (m *managed) logWarn(msg string, attrs ...any) {
+	if m.logger != nil {
+		m.logger.Warn(msg, attrs...)
+	}
 }
 
 // All listeners share a trust lifetime. Stop siblings on the first exit
@@ -399,32 +475,77 @@ func (m *managed) serveServices(ctx context.Context, e *transport.Engine, socket
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	count := len(routes)
-	done := make(chan error, count+1)
+	done := make(chan error, count+2)
+
+	server := broker.New(e)
+	server.Diagnostics = func() broker.Status {
+		d := m.supervisor.Diagnostics()
+		v := broker.Status{ActiveStream: d.ActiveStream, LastUpdateUnix: d.LastUpdateUnix, Stale: true}
+		if t := e.Snapshot(); t != nil {
+			v.Generation = t.Generation()
+			v.Stale = t.Current(uint64(time.Now().Unix())) != nil
+		}
+		if m.certs != nil {
+			v.CertNotAfterUnix = m.certs.NotAfterUnix()
+		}
+		if m.relay != nil {
+			r := m.relay.Diagnostics()
+			v.RelayConnected = r.Connected
+			v.GrantExpiresUnix = r.GrantExpiresUnix
+		}
+		return v
+	}
+	server.RenewalFailures = func() uint64 {
+		total := m.supervisor.Diagnostics().RenewalFailures
+		if m.relay != nil {
+			total += m.relay.Diagnostics().RenewalFailures
+		}
+		return total
+	}
 	if socket != "" {
 		l, err := broker.ListenUnix(socket, uid)
 		if err != nil {
 			return err
 		}
 		count++
-		server := broker.New(e)
-		server.Diagnostics = func() broker.Status {
-			d := m.supervisor.Diagnostics()
-			v := broker.Status{ActiveStream: d.ActiveStream, LastUpdateUnix: d.LastUpdateUnix, Stale: true}
-			if t := e.Snapshot(); t != nil {
-				v.Generation = t.Generation()
-				v.Stale = t.Current(uint64(time.Now().Unix())) != nil
-			}
-			if m.certs != nil {
-				v.CertNotAfterUnix = m.certs.NotAfterUnix()
-			}
-			if m.relay != nil {
-				r := m.relay.Diagnostics()
-				v.RelayConnected = r.Connected
-				v.GrantExpiresUnix = r.GrantExpiresUnix
-			}
-			return v
-		}
 		go func() { done <- server.Serve(ctx, l) }()
+	}
+	if m.metricsListen != "" {
+		if err := validateLoopbackAddr(m.metricsListen); err != nil {
+			return err
+		}
+		ml, err := net.Listen("tcp", m.metricsListen)
+		if err != nil {
+			return err
+		}
+		if m.onMetricsListen != nil {
+			m.onMetricsListen(ml.Addr())
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/metrics", func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			telemetry.WriteHTTP(rw, server.MetricsFamilies())
+		})
+		msrv := &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
+		stopMetrics := context.AfterFunc(ctx, func() { _ = msrv.Close() })
+		count++
+		go func() {
+			defer stopMetrics()
+			err := msrv.Serve(ml)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			done <- err
+		}()
 	}
 	for _, r := range routes {
 		go func() { done <- r.Serve(ctx, e) }()
@@ -579,14 +700,24 @@ func (m *managed) followStream(ctx context.Context, s state, cfg transport.Confi
 		if first {
 			e, err := transport.OpenView(cfg, view)
 			if err != nil {
+				m.logWarn("initial view load failed", slog.String("error", err.Error()))
 				return err
 			}
 			engine = e
 		} else if err := engine.ApplyView(view); err != nil {
+			m.logWarn("view update failed", slog.String("error", err.Error()))
 			return err
 		}
 		if err := reconcileRelay(engine); err != nil {
+			m.logWarn("relay reconciliation failed", slog.String("error", err.Error()))
 			return err
+		}
+		if t := engine.Snapshot(); t != nil {
+			if first {
+				m.logInfo("initial view loaded", slog.Uint64("generation", t.Generation()), slog.Int("peers", len(t.Peers())))
+			} else {
+				m.logInfo("view updated", slog.Uint64("generation", t.Generation()), slog.Int("peers", len(t.Peers())))
+			}
 		}
 		if first {
 			done = make(chan error, 1)

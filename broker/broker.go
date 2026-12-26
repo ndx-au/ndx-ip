@@ -22,6 +22,7 @@ import (
 
 	"github.com/ndx-au/ndx-ip/core/identity"
 	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/internal/telemetry"
 	"github.com/ndx-au/ndx-ip/overlay/admission"
 	"github.com/ndx-au/ndx-ip/overlay/resolver"
 	"github.com/ndx-au/ndx-ip/overlay/service"
@@ -123,9 +124,81 @@ type poolEntry struct {
 	lastUsed time.Time
 }
 
+type brokerEndpointCounter struct {
+	ok  atomic.Uint64
+	err atomic.Uint64
+}
+
+type brokerCounters struct {
+	identity    brokerEndpointCounter
+	resolve     brokerEndpointCounter
+	verify      brokerEndpointCounter
+	call        brokerEndpointCounter
+	diagnostics brokerEndpointCounter
+	metrics     brokerEndpointCounter
+	other       brokerEndpointCounter
+}
+
+func (c *brokerCounters) forPath(path string) *brokerEndpointCounter {
+	switch path {
+	case prefix + "identity":
+		return &c.identity
+	case prefix + "resolve":
+		return &c.resolve
+	case prefix + "verify":
+		return &c.verify
+	case prefix + "call":
+		return &c.call
+	case prefix + "diagnostics", "/v1/diagnostics":
+		return &c.diagnostics
+	case prefix + "metrics":
+		return &c.metrics
+	default:
+		return &c.other
+	}
+}
+
+func (c *brokerCounters) record(path string, ok bool) {
+	target := c.forPath(path)
+	if ok {
+		target.ok.Add(1)
+	} else {
+		target.err.Add(1)
+	}
+}
+
+func (c *brokerCounters) samples() []telemetry.Sample {
+	items := []struct {
+		name string
+		cnt  *brokerEndpointCounter
+	}{
+		{"call", &c.call},
+		{"diagnostics", &c.diagnostics},
+		{"identity", &c.identity},
+		{"metrics", &c.metrics},
+		{"resolve", &c.resolve},
+		{"verify", &c.verify},
+	}
+	samples := make([]telemetry.Sample, 0, len(items)*2+2)
+	for _, it := range items {
+		samples = append(samples,
+			telemetry.UintSample(it.cnt.ok.Load(), telemetry.Label{Name: "endpoint", Value: it.name}, telemetry.Label{Name: "result", Value: "ok"}),
+			telemetry.UintSample(it.cnt.err.Load(), telemetry.Label{Name: "endpoint", Value: it.name}, telemetry.Label{Name: "result", Value: "error"}),
+		)
+	}
+	if c.other.ok.Load() > 0 || c.other.err.Load() > 0 {
+		samples = append(samples,
+			telemetry.UintSample(c.other.ok.Load(), telemetry.Label{Name: "endpoint", Value: "other"}, telemetry.Label{Name: "result", Value: "ok"}),
+			telemetry.UintSample(c.other.err.Load(), telemetry.Label{Name: "endpoint", Value: "other"}, telemetry.Label{Name: "result", Value: "error"}),
+		)
+	}
+	return samples
+}
+
 type Server struct {
-	Diagnostics func() Status
-	Pool        PoolConfig
+	Diagnostics     func() Status
+	RenewalFailures func() uint64
+	Pool            PoolConfig
 	restrictedStreams
 	engine    *transport.Engine
 	slots     chan struct{}
@@ -135,6 +208,7 @@ type Server struct {
 	pool      map[poolKey]*poolEntry
 	closed    bool
 	poolDials atomic.Uint64
+	requests  brokerCounters
 }
 
 func New(e *transport.Engine) *Server {
@@ -379,25 +453,114 @@ func errorStatus(err error) (int, w.Code) {
 	}
 }
 
+// MetricsFamilies returns public-only Prometheus metric families for ndx-netd.
+func (s *Server) MetricsFamilies() []telemetry.Family {
+	var st Status
+	if s.Diagnostics != nil {
+		st = s.Diagnostics()
+	}
+	var peers int
+	var handshakes uint64
+	if s.engine != nil {
+		handshakes = s.engine.HandshakeFailures()
+		if t := s.engine.Snapshot(); t != nil {
+			peers = len(t.Peers())
+			if s.Diagnostics == nil {
+				st.Generation = t.Generation()
+				st.Stale = t.Current(uint64(time.Now().Unix())) != nil
+			}
+		}
+	}
+	var renewalFailures uint64
+	if s.RenewalFailures != nil {
+		renewalFailures = s.RenewalFailures()
+	}
+	return []telemetry.Family{
+		{
+			Name:    "ndx_netd_generation",
+			Help:    "Current verified authority generation active in ndx-netd.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.UintSample(st.Generation)},
+		},
+		{
+			Name:    "ndx_netd_stale",
+			Help:    "1 if the active view is stale or expired, 0 otherwise.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.BoolSample(st.Stale)},
+		},
+		{
+			Name:    "ndx_netd_peers",
+			Help:    "Current number of admitted remote overlay peers.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(int64(peers))},
+		},
+		{
+			Name:    "ndx_netd_relay_connected",
+			Help:    "1 if the outbound relay session is connected, 0 otherwise.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.BoolSample(st.RelayConnected)},
+		},
+		{
+			Name:    "ndx_netd_cert_not_after_unix",
+			Help:    "Unix timestamp when the local online client TLS certificate expires.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(st.CertNotAfterUnix)},
+		},
+		{
+			Name:    "ndx_netd_relay_grant_expires_unix",
+			Help:    "Unix timestamp when the active relay grant expires.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.UintSample(st.GrantExpiresUnix)},
+		},
+		{
+			Name:    "ndx_netd_handshake_failures_total",
+			Help:    "Total failed overlay TLS or capability verification handshakes.",
+			Type:    telemetry.CounterType,
+			Samples: []telemetry.Sample{telemetry.UintSample(handshakes)},
+		},
+		{
+			Name:    "ndx_netd_renewal_failures_total",
+			Help:    "Total directory view or relay grant renewal failures.",
+			Type:    telemetry.CounterType,
+			Samples: []telemetry.Sample{telemetry.UintSample(renewalFailures)},
+		},
+		{
+			Name:    "ndx_netd_broker_requests_total",
+			Help:    "Total broker IPC HTTP requests by endpoint and result.",
+			Type:    telemetry.CounterType,
+			Samples: s.requests.samples(),
+		},
+	}
+}
+
 func (s *Server) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	out.Header().Set("Cache-Control", "no-store")
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	default:
+		s.requests.record(r.URL.Path, false)
 		http.Error(out, "LIMIT", http.StatusTooManyRequests)
 		return
 	}
 	if r.URL.IsAbs() || r.URL.RawPath != "" {
+		s.requests.record(r.URL.Path, false)
 		http.Error(out, "POLICY", http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == prefix+"metrics" {
+		s.requests.record(r.URL.Path, true)
+		telemetry.WriteHTTP(out, s.MetricsFamilies())
 		return
 	}
 	result, err := s.dispatch(out, r)
 	if err != nil {
+		s.requests.record(r.URL.Path, false)
 		status, code := errorStatus(err)
 		http.Error(out, code.String(), status)
 		return
 	}
+	s.requests.record(r.URL.Path, true)
 	out.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(out).Encode(result)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	crypto "github.com/ndx-au/ndx-ip/core/crypto"
 	w "github.com/ndx-au/ndx-ip/core/wire"
+	"github.com/ndx-au/ndx-ip/internal/telemetry"
 )
 
 type ServerConfig struct {
@@ -56,6 +57,13 @@ type Server struct {
 	lastReloadError    string
 	lastReloadUnix     int64
 	validCrypto        atomic.Uint64
+	reloadErrors       atomic.Uint64
+	handshakeFailures  atomic.Uint64
+	dropRateLimit      atomic.Uint64
+	dropQueueFull      atomic.Uint64
+	dropUnauthorized   atomic.Uint64
+	dropInvalidSession atomic.Uint64
+	dropUnknownDest    atomic.Uint64
 }
 type session struct {
 	checkedAt, revision  uint64
@@ -118,6 +126,7 @@ func (s *Server) RecordReloadError(err error) {
 	if err == nil {
 		return
 	}
+	s.reloadErrors.Add(1)
 	s.mu.Lock()
 	s.lastReloadError = err.Error()
 	s.lastReloadUnix = time.Now().Unix()
@@ -311,16 +320,16 @@ func (s *Server) ServeTLS(l net.Listener, getCert func(*tls.ClientHelloInfo) (*t
 	return srv.Serve(tls.NewListener(l, cfg))
 }
 
-func (s *Server) serveDiagnostics(rw http.ResponseWriter, r *http.Request) {
+func (s *Server) authorizeDiagnostics(rw http.ResponseWriter, r *http.Request) bool {
 	if r.TLS == nil || hybrid(*r.TLS) != nil || len(s.cfg.DiagnosticsSPKIs) == 0 || len(r.TLS.PeerCertificates) == 0 {
 		http.Error(rw, "denied", http.StatusForbidden)
-		return
+		return false
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	now := time.Now()
 	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
 		http.Error(rw, "denied", http.StatusForbidden)
-		return
+		return false
 	}
 	if s.cfg.DiagnosticsCAs != nil {
 		var inters *x509.CertPool
@@ -337,19 +346,99 @@ func (s *Server) serveDiagnostics(rw http.ResponseWriter, r *http.Request) {
 			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		}); err != nil {
 			http.Error(rw, "denied", http.StatusForbidden)
-			return
+			return false
 		}
 	}
 	if !slices.Contains(s.cfg.DiagnosticsSPKIs, SPKI(*r.TLS)) {
 		http.Error(rw, "denied", http.StatusForbidden)
-		return
+		return false
 	}
 	if r.Method != http.MethodGet {
 		http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	return true
+}
+
+func (s *Server) serveDiagnostics(rw http.ResponseWriter, r *http.Request) {
+	if !s.authorizeDiagnostics(rw, r) {
 		return
 	}
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(s.Diagnostics())
+}
+
+func (s *Server) metricsFamilies() []telemetry.Family {
+	d := s.Diagnostics()
+	return []telemetry.Family{
+		{
+			Name:    "ndx_relay_active_sessions",
+			Help:    "Current number of authenticated relay sessions.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(int64(d.ActiveSessions))},
+		},
+		{
+			Name:    "ndx_relay_active_connections",
+			Help:    "Current number of active relay WebSocket connections.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(int64(d.ActiveConnections))},
+		},
+		{
+			Name:    "ndx_relay_trust_revision",
+			Help:    "Current monotonic compiled trust snapshot revision.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.UintSample(d.TrustRevision)},
+		},
+		{
+			Name:    "ndx_relay_draining",
+			Help:    "1 if the relay is draining for shutdown, 0 otherwise.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.BoolSample(d.Draining)},
+		},
+		{
+			Name:    "ndx_relay_cert_not_after_unix",
+			Help:    "Unix timestamp when the active relay TLS server certificate expires.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(d.CertNotAfterUnix)},
+		},
+		{
+			Name:    "ndx_relay_last_reload_unix",
+			Help:    "Unix timestamp of the last trust reload attempt.",
+			Type:    telemetry.GaugeType,
+			Samples: []telemetry.Sample{telemetry.IntSample(d.LastReloadUnix)},
+		},
+		{
+			Name:    "ndx_relay_reload_errors_total",
+			Help:    "Total failed trust reload attempts.",
+			Type:    telemetry.CounterType,
+			Samples: []telemetry.Sample{telemetry.UintSample(s.reloadErrors.Load())},
+		},
+		{
+			Name:    "ndx_relay_handshake_failures_total",
+			Help:    "Total failed relay WebSocket or authentication handshakes.",
+			Type:    telemetry.CounterType,
+			Samples: []telemetry.Sample{telemetry.UintSample(s.handshakeFailures.Load())},
+		},
+		{
+			Name: "ndx_relay_forwarding_drops_total",
+			Help: "Total dropped relay forwarding datagrams by reason.",
+			Type: telemetry.CounterType,
+			Samples: []telemetry.Sample{
+				telemetry.UintSample(s.dropInvalidSession.Load(), telemetry.Label{Name: "reason", Value: "invalid_session"}),
+				telemetry.UintSample(s.dropQueueFull.Load(), telemetry.Label{Name: "reason", Value: "queue_full"}),
+				telemetry.UintSample(s.dropRateLimit.Load(), telemetry.Label{Name: "reason", Value: "rate_limit"}),
+				telemetry.UintSample(s.dropUnauthorized.Load(), telemetry.Label{Name: "reason", Value: "unauthorized"}),
+				telemetry.UintSample(s.dropUnknownDest.Load(), telemetry.Label{Name: "reason", Value: "unknown_dest"}),
+			},
+		},
+	}
+}
+
+func (s *Server) serveMetrics(rw http.ResponseWriter, r *http.Request) {
+	if !s.authorizeDiagnostics(rw, r) {
+		return
+	}
+	telemetry.WriteHTTP(rw, s.metricsFamilies())
 }
 
 func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
@@ -357,13 +446,21 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		s.serveDiagnostics(rw, r)
 		return
 	}
+	if r.URL.Path == "/metrics" {
+		s.serveMetrics(rw, r)
+		return
+	}
 	if r.URL.Path != "/v1/relay" || r.TLS == nil || hybrid(*r.TLS) != nil || strings.TrimSpace(r.Header.Get("Sec-WebSocket-Protocol")) != Subprotocol {
+		if r.URL.Path == "/v1/relay" {
+			s.handshakeFailures.Add(1)
+		}
 		http.Error(rw, "denied", http.StatusForbidden)
 		return
 	}
 	s.mu.Lock()
 	if s.closed || s.draining || s.connections >= s.cfg.MaxConnections {
 		s.mu.Unlock()
+		s.handshakeFailures.Add(1)
 		http.Error(rw, "unavailable", 503)
 		return
 	}
@@ -372,6 +469,7 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	defer func() { s.mu.Lock(); s.connections--; s.mu.Unlock() }()
 	c, e := websocket.Accept(rw, r, &websocket.AcceptOptions{Subprotocols: []string{Subprotocol}, CompressionMode: websocket.CompressionDisabled})
 	if e != nil {
+		s.handshakeFailures.Add(1)
 		return
 	}
 	defer c.CloseNow()
@@ -387,6 +485,7 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	cancel()
 	fail := func() { _ = write(r.Context(), c, control(5, uint64(7))) }
 	if e != nil || f.Type != 2 {
+		s.handshakeFailures.Add(1)
 		fail()
 		return
 	}
@@ -394,12 +493,14 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Decode into raw records through Parse to retain the typed fields.
 	var a []wRaw
 	if w.Decode(f.Payload, &a) != nil || len(a) != 2 {
+		s.handshakeFailures.Add(1)
 		fail()
 		return
 	}
 	for i := range a {
 		raw[i], e = w.Parse(a[i])
 		if e != nil {
+			s.handshakeFailures.Add(1)
 			fail()
 			return
 		}
@@ -408,6 +509,7 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	proof, ok2 := raw[1].Body.Fields.(w.RelayProof)
 	exp, e := exporter(r.TLS)
 	if !ok || !ok2 || e != nil || raw[1].Body.Policy != 1 || raw[1].Body.Sequence != 1 || raw[1].Body.End-raw[1].Body.Start > 30 || raw[1].Body.ValidAt(unix()) != nil || proof.Challenge != challenge || proof.Grant != raw[0].Body.ID() || proof.Exporter != exp || crypto.Verify(raw[1], w.Keys{g.PoP}) != nil {
+		s.handshakeFailures.Add(1)
 		fail()
 		return
 	}
@@ -471,6 +573,7 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		break
 	}
 	if e != nil {
+		s.handshakeFailures.Add(1)
 		fail()
 		return
 	}
@@ -524,7 +627,17 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 				if f.Type == 4 {
 					sender := s.sessions[f.Handle]
 					// A renewed sender may retain its handle with a narrower peer list.
-					valid = sender != nil && s.valid(sender, unix()) == nil && s.valid(p, unix()) == nil && allowedPair(sender, p)
+					now := unix()
+					switch {
+					case sender == nil:
+						s.dropUnknownDest.Add(1)
+					case s.valid(sender, now) != nil || s.valid(p, now) != nil:
+						s.dropInvalidSession.Add(1)
+					case !allowedPair(sender, p):
+						s.dropUnauthorized.Add(1)
+					default:
+						valid = true
+					}
 				}
 				s.mu.Unlock()
 				if !valid {
@@ -567,6 +680,7 @@ func (s *Server) forward(src *session, f w.RelayFrame) {
 	defer s.mu.Unlock()
 	now := unix()
 	if s.valid(src, now) != nil {
+		s.dropInvalidSession.Add(1)
 		return
 	}
 	if src.second != now {
@@ -575,16 +689,27 @@ func (s *Server) forward(src *session, f w.RelayFrame) {
 	}
 	src.packets++
 	if src.packets > uint32(src.fields.Rate) {
+		s.dropRateLimit.Add(1)
 		return
 	}
 	dst := s.sessions[f.Handle]
-	if dst == nil || s.valid(dst, now) != nil || !allowedPair(src, dst) {
+	if dst == nil {
+		s.dropUnknownDest.Add(1)
+		return
+	}
+	if s.valid(dst, now) != nil {
+		s.dropInvalidSession.Add(1)
+		return
+	}
+	if !allowedPair(src, dst) {
+		s.dropUnauthorized.Add(1)
 		return
 	}
 	f.Handle = src.handle
 	select {
 	case dst.queue <- f:
 	default:
+		s.dropQueueFull.Add(1)
 	}
 }
 

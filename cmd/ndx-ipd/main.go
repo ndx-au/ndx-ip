@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"github.com/ndx-au/ndx-ip/directory/snapshot"
 	"github.com/ndx-au/ndx-ip/directory/state"
 	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/internal/telemetry"
 	"github.com/ndx-au/ndx-ip/internal/version"
 )
 
@@ -89,6 +91,10 @@ func digest(s string) ([32]byte, error) {
 }
 
 func run(ctx context.Context, args []string) error {
+	return runWith(ctx, args, os.Stderr)
+}
+
+func runWith(ctx context.Context, args []string, logOut io.Writer) error {
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Println("ndx-ipd", version.Version)
 		return nil
@@ -109,7 +115,17 @@ func run(ctx context.Context, args []string) error {
 	id := fs.Uint64("raft-id", 0, "local voter ID")
 	peers := fs.String("raft-peers", "", "comma-separated id=host:port entries")
 	join := fs.Bool("raft-join", false, "join an existing Mode 2 cluster as a replacement voter")
+	logFormat, logLevel := telemetry.AddLogFlags(fs)
 	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	logger, err := telemetry.NewLogger(telemetry.LogConfig{
+		Format: *logFormat,
+		Level:  *logLevel,
+		Daemon: "ndx-ipd",
+		Output: logOut,
+	})
+	if err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "" || *join) {
@@ -136,6 +152,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	api.CertExpiry = certs.NotAfterUnix
 	api.RaftID = *id
+	api.Logger = logger
 	var link *consensus.HTTPS
 	var ids []uint64
 	if *mode == 2 {
@@ -208,7 +225,9 @@ func run(ctx context.Context, args []string) error {
 		link.Node = voter
 		api.Writer = voter
 		api.Leader = voter.Leader
+		api.AppliedIndex = voter.AppliedIndex
 		mux.Handle("/raft", link)
+		logger.Info("raft voter initialized", slog.Uint64("raft_id", *id), slog.Bool("join", *join), slog.Int("peers", len(ids)))
 	}
 	failures := make(chan error, 4)
 	if len(b.Records) > 0 && store.Generation() == 0 {
@@ -217,8 +236,10 @@ func run(ctx context.Context, args []string) error {
 		}
 		if voter == nil {
 			if err = initialize(); err != nil {
+				logger.Error("initial bootstrap submission failed", slog.String("error", err.Error()))
 				return err
 			}
+			logger.Info("initial bootstrap records committed", slog.Uint64("generation", store.Generation()))
 		} else {
 			go func() {
 				for store.Generation() == 0 {
@@ -228,7 +249,9 @@ func run(ctx context.Context, args []string) error {
 					case <-time.After(100 * time.Millisecond):
 					}
 					if voter.Leader() == *id {
+						logger.Info("raft leader initializing bootstrap records", slog.Uint64("raft_id", *id))
 						if err := initialize(); err != nil && store.Generation() == 0 {
+							logger.Error("raft bootstrap submission failed", slog.String("error", err.Error()))
 							failures <- err
 						}
 						return
@@ -257,6 +280,9 @@ func run(ctx context.Context, args []string) error {
 				if errors.As(err, &cause) && (cause.Code == w.REVOKED || cause.Code == w.DENIED || cause.Code == w.EQUIVOCATION) {
 					resolver.Invalidate()
 				}
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("local dns view subscription interrupted", slog.String("error", err.Error()))
+				}
 				select {
 				case <-ctx.Done():
 					return
@@ -269,14 +295,18 @@ func run(ctx context.Context, args []string) error {
 			defer server.Shutdown()
 			go func() { failures <- server.ListenAndServe() }()
 		}
+		logger.Info("local dns listener started", slog.String("dns_listen", *local))
 	}
+	logger.Info("directory server starting", slog.Int("mode", *mode), slog.String("listen", *listen), slog.Uint64("raft_id", *id), slog.Uint64("generation", store.Generation()))
 	srv := &http.Server{Addr: *listen, Handler: mux, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute}
 	defer srv.Close()
 	go func() { failures <- srv.ListenAndServeTLS("", "") }()
 	select {
 	case <-ctx.Done():
+		logger.Info("directory server shutting down", slog.Int("mode", *mode))
 		return nil
 	case err := <-failures:
+		logger.Error("directory server failed", slog.String("error", err.Error()))
 		return err
 	}
 }

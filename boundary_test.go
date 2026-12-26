@@ -59,6 +59,12 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 				}
 				continue
 			}
+			if within(source, modulePath+"/internal/telemetry") {
+				if !standard[target] {
+					violations = append(violations, fmt.Sprintf("%s -> %s: internal/telemetry must use Go standard library only", source, target))
+				}
+				continue
+			}
 			if !within(target, modulePath) {
 				if (within(source, modulePath+"/directory") || source == modulePath+"/cmd/ndx-ipd") &&
 					(within(target, "go.etcd.io/raft/v3") || target == "go.etcd.io/bbolt" || target == "github.com/miekg/dns" || target == "google.golang.org/protobuf/proto") {
@@ -301,6 +307,14 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 			graph := importGraph{modulePath + "/internal/tlsreload": {target}}
 			if violations := validateBoundaries(graph, map[string]bool{"crypto/tls": true}); len(violations) != 1 {
 				t.Fatalf("non-stdlib import internal/tlsreload -> %s must be rejected, got %v", target, violations)
+			}
+		}
+	})
+	t.Run("telemetry-stdlib-only", func(t *testing.T) {
+		for _, target := range []string{modulePath + "/directory/consensus", modulePath + "/core/wire", "github.com/prometheus/client_golang/prometheus", "example.com/thirdparty"} {
+			graph := importGraph{modulePath + "/internal/telemetry": {target}}
+			if violations := validateBoundaries(graph, map[string]bool{"log/slog": true, "net/http": true}); len(violations) != 1 {
+				t.Fatalf("non-stdlib import internal/telemetry -> %s must be rejected, got %v", target, violations)
 			}
 		}
 	})
