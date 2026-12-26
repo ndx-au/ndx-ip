@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T09:12:42Z",
+  "reconciled_at": "2026-12-26T09:31:36Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "db4d627e5137d0d3a82b596f2c58b4728089c255baa766656b477ee66cf0c396",
   "phases": {
@@ -766,21 +766,25 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T09:11:59Z",
-          "comments_count": 4,
+          "updated_at": "2026-12-26T09:30:57Z",
+          "comments_count": 5,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8086683757",
             "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8087453640",
             "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089769470",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51925077282",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51925072577",
-            "https://github.com/ndx-au/ndx-ip/actions/runs/51925073002"
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51925073002",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51926629814",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51926623395"
           ],
           "blocking_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8086683757",
             "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8087120215",
             "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8087453640",
-            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073"
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073",
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089769470"
           ]
         },
         {
@@ -820,7 +824,7 @@
       "flags": [
         "external_qualification_blocked:P13-S04(F04)"
       ],
-      "notes": "Independent ndx-verify-phase P13 Pass 2 at 75504e5 cleared all local defects (F01, F02, F03; local_code_defects: 0). Deterministic bbolt corruption test fix 3683ab9 restored green GitHub Actions CI (Go checks #51925077282 / #51925072577, CodeQL #51925073002). External lab qualification at 3683ab9 (#40#issuecomment-8089431073) verified Drill 1 (5-host Linux separate-UID + Mode 2 failover + 2-of-3 quorum-loss 409), Drill 2 (4-host Linux relay-only NAT + SIGHUP revocation + SIGTERM DRAIN reconnect), and Drill 3 OpenBSD 8.0 amd64 (all 23 packages + TestSocket/peer-credentials) PASS. P13-S04 (#40), P13-S05 (#41), and phase-fix-P13.md remain OPEN strictly for remaining Drill 3 native FreeBSD and macOS (darwin/arm64) execution (F04)."
+      "notes": "Independent ndx-verify-phase P13 Pass 2 at 75504e5 cleared all local defects (F01, F02, F03; local_code_defects: 0). Deterministic bbolt corruption test fix 3683ab9 restored green GitHub Actions CI (Go checks #51925077282 / #51925072577 / #51926629814 / #51926623395, CodeQL #51925073002). External lab qualification verified Drill 1 (5-host Linux separate-UID + Mode 2 failover + 2-of-3 quorum-loss 409), Drill 2 (4-host Linux relay-only NAT + SIGHUP revocation + SIGTERM DRAIN reconnect), Drill 3 OpenBSD 8.0 amd64 (all 23 packages + TestSocket/peer-credentials, #40#issuecomment-8089431073), and Drill 3 macOS darwin/arm64 (Darwin 27.3.0, go1.27.5, all 23 packages + TestSocket/peer-credentials, #40#issuecomment-8089769470) PASS. P13-S04 (#40), P13-S05 (#41), and phase-fix-P13.md remain OPEN strictly for remaining Drill 3 native FreeBSD execution (F04)."
     }
   },
   "flags": {

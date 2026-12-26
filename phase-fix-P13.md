@@ -2,10 +2,10 @@
 
 - **Phase:** `P13` — Structured observability, reproducible releases, and thin broker SDKs
 - **Pass:** 2
-- **Reviewed UTC:** 2026-12-26T09:13:00Z
-- **Reviewed revision:** `3683ab90a07860334f1073f31e7b0e51bae6d7be` (`overhaul/roadmap-m5-m7`; CI `race-and-fuzz` deterministic `bbolt` test fix `3683ab9`, plus Pass 2 baseline `75504e549da1ca839f525efe8b073ce99f158404`)
-- **Verdict:** `NEEDS_FIXES` (`local_code_defects: 0`, `external_blockers: 1` — narrowed to native FreeBSD & macOS `darwin/arm64` in Drill 3)
-- **Summary:** 1 open (0 local code/packaging/script defects + 1 remaining external qualification blocker: Drill 3 FreeBSD & macOS) · Drills 1, 2, & Drill 3 OpenBSD 8.0 PASS · 3 verified fixed · 0 regressed
+- **Reviewed UTC:** 2026-12-26T09:32:00Z
+- **Reviewed revision:** `56fb72b977301a35be6431210dadccfc0c9bb674` (`overhaul/roadmap-m5-m7`; identical Go source to `3683ab90a07860334f1073f31e7b0e51bae6d7be`)
+- **Verdict:** `NEEDS_FIXES` (`local_code_defects: 0`, `external_blockers: 1` — narrowed strictly to native FreeBSD in Drill 3)
+- **Summary:** 1 open (0 local code/packaging/script defects + 1 remaining external qualification blocker: Drill 3 native FreeBSD) · Drills 1, 2, Drill 3 OpenBSD 8.0, & Drill 3 macOS `darwin/arm64` PASS · 3 verified fixed · 0 regressed
 
 ## Slice audit
 
@@ -14,8 +14,8 @@
 | `P13-S01` | `#37` | CLOSED (`completed`) | `c0e97ef` / `75504e5` | PASS | `F01` verified fixed (`os.MkdirTemp("", "n")` + `0700` + `s.sock` in `metrics_test.go` and `sdk_integration_test.go`); `go test -count=5 ./cmd/ndx-netd` (`44.531s`), full `go test -json ./...`, and `-race` all pass under a 49-character `TMPDIR`. |
 | `P13-S02` | `#38` | CLOSED (`completed`) | `c0e97ef` / `75504e5` | PASS | `F02` verified fixed (`CapabilityBoundingSet=CAP_CHOWN` + `AmbientCapabilities=CAP_CHOWN` on `ndx-netd.service` only, empty caps on `ndx-ipd.service`/`ndx-relay.service`, accurate `0600` / `os.Chown` / Linux+BSD docs in `deploy/README.md`, and isolated known-bad controls failing `tools/test_release.py`). |
 | `P13-S03` | `#39` | CLOSED (`completed`) | `c0e97ef` / `75504e5` | PASS | Zero-dep Python (`4/4`) and TypeScript (`4/4`) SDKs pass all 28 `broker/testdata/protocol.json` and 34 `ingress/phc/testdata/frames.json` vectors, plus live `TestBrokerSDKIntegration` under 49-char `TMPDIR`. |
-| `P13-S04` | `#40` | OPEN | `3683ab9` | PARTIAL (external) | `F03` verified fixed; **Drill 1** (5-host Linux separate-UID `ndx-netd` + Mode 2 failover + 2-of-3 quorum-loss `409`), **Drill 2** (4-host Linux relay-only NAT + `SIGHUP` revocation + `SIGTERM` `DRAIN` reconnect), and **Drill 3 OpenBSD 8.0 `amd64`** (`TestSocket/peer-credentials` + full `go test -count=1 ./...`) all **PASS** ([`#40` comment](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073)). Remains OPEN strictly for Drill 3 native FreeBSD and macOS (`darwin/arm64`) (`F04`). |
-| `P13-S05` | `#41` | OPEN | `3683ab9` | BLOCKED (external) | All local code, packaging, SDK, telemetry, race, and CI gates pass (`local_code_defects: 0`, `Go checks` + `CodeQL` green on `3683ab9`); remains OPEN pending remaining Drill 3 native FreeBSD & macOS qualification (`F04`). |
+| `P13-S04` | `#40` | OPEN | `56fb72b` | PARTIAL (external) | `F03` verified fixed; **Drill 1** (5-host Linux separate-UID `ndx-netd` + Mode 2 failover + 2-of-3 quorum-loss `409`), **Drill 2** (4-host Linux relay-only NAT + `SIGHUP` revocation + `SIGTERM` `DRAIN` reconnect), **Drill 3 OpenBSD 8.0 `amd64`**, and **Drill 3 macOS `darwin/arm64`** (`Darwin 27.3.0`, `go1.27.5`) all **PASS** ([`#40` Linux/OpenBSD](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073), [`#40` macOS](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089769470)). Remains OPEN strictly for Drill 3 native FreeBSD (`F04`). |
+| `P13-S05` | `#41` | OPEN | `56fb72b` | BLOCKED (external) | All local code, packaging, SDK, telemetry, race, and CI gates pass (`local_code_defects: 0`); remains OPEN strictly pending remaining Drill 3 native FreeBSD qualification (`F04`). |
 
 ## Open findings
 
@@ -26,14 +26,15 @@ _(None — all Pass 1 local defects `F01`, `F02`, and `F03` verified fixed in Pa
 ### External-qualification blockers (`external_blockers: 1`, operator-owned)
 
 - [ ] **F04** (`Blocker` — `EXTERNAL_QUALIFICATION_REQUIRED`) — **Slice:** `P13-S04` (`#40`) & `P13-S05` (`#41`) · **Ref:** `ROADMAP.md` P13 Exit Gates / `#40` Criteria 2–5
-  - **First seen:** Pass 1 (`eec11b799bd3bac5b798aac5e9114470623ad172`) · **Last checked:** `3683ab90a07860334f1073f31e7b0e51bae6d7be`
-  - **Completed external qualification at `3683ab9` ([`#40#issuecomment-8089431073`](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073)):**
-    - [x] **Drill 1 (PASS):** 5-host Linux `x86_64` lab with separate OS accounts (`UID A` daemon, `UID B` authorized `--uid`, `UID C` unauthorized rejected `EACCES`), live 3-node Mode 2 Raft failover (`voter 1` -> `voter 2`, `applied_index 3 -> 4`, pre/post C1 RPC `HTTP 200`), and 2-of-3 quorum-loss control (`POST /v3/records` -> `HTTP 409`).
-    - [x] **Drill 2 (PASS):** 4-host Linux `x86_64` lab with direct UDP disabled via `ndx-relay` and Mode 2 `POST /v3/mappings`, relayed C1 RPC `HTTP 200`, `SIGHUP` trust reload (`trust_revision 1 -> 2`, `active_sessions 3 -> 2`, revoked peer dropped & rejected `DENIED: relay` while unaffected peer stayed `200`), and `SIGTERM` `DRAIN` (`"relay draining"`) + automatic reconnect `HTTP 200`.
-    - [x] **Drill 3 — Native OpenBSD 8.0 `amd64` (`go1.27.1`) (PASS):** `TestSocket/peer-credentials` (`0.086s`) and all 23 packages in `CGO_ENABLED=0 go test -count=1 ./...` passed (`0` failures, `0` skips).
-  - **Remaining defect (still open):** Native **FreeBSD** and native **macOS (`darwin/arm64`)** hardware qualification for Drill 3 (`CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker` and `CGO_ENABLED=0 go test -count=1 ./...`) has not yet been executed.
-  - **Expected vs observed:** Expected real sanitized external execution evidence for all Drill 1–3 targets on `#40` and in `.progress/` before closing `#40`, `#41`, and `P13`. Observed: Drills 1, 2, and Drill 3 OpenBSD 8.0 verified PASS; FreeBSD and macOS (`darwin/arm64`) remain honestly open pending target hardware.
-  - **Required to close:** Execute `sh tools/qualification/drill3_native_bsd_macos.sh` on native FreeBSD and native macOS (`darwin/arm64`), post sanitized evidence on `#40`, append a `.progress/milestone/M007.*.md` entry, close `#40`, and run final `ndx-verify-phase P13`.
+  - **First seen:** Pass 1 (`eec11b799bd3bac5b798aac5e9114470623ad172`) · **Last checked:** `56fb72b977301a35be6431210dadccfc0c9bb674`
+  - **Completed external qualification ([`#40#issuecomment-8089431073`](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073), [`#40#issuecomment-8089769470`](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089769470)):**
+    - [x] **Drill 1 (PASS at `3683ab9`):** 5-host Linux `x86_64` lab with separate OS accounts (`UID A` daemon, `UID B` authorized `--uid`, `UID C` unauthorized rejected `EACCES`), live 3-node Mode 2 Raft failover (`voter 1` -> `voter 2`, `applied_index 3 -> 4`, pre/post C1 RPC `HTTP 200`), and 2-of-3 quorum-loss control (`POST /v3/records` -> `HTTP 409`).
+    - [x] **Drill 2 (PASS at `3683ab9`):** 4-host Linux `x86_64` lab with direct UDP disabled via `ndx-relay` and Mode 2 `POST /v3/mappings`, relayed C1 RPC `HTTP 200`, `SIGHUP` trust reload (`trust_revision 1 -> 2`, `active_sessions 3 -> 2`, revoked peer dropped & rejected `DENIED: relay` while unaffected peer stayed `200`), and `SIGTERM` `DRAIN` (`"relay draining"`) + automatic reconnect `HTTP 200`.
+    - [x] **Drill 3 — Native OpenBSD 8.0 `amd64` (`go1.27.1`) (PASS at `3683ab9`):** `TestSocket/peer-credentials` (`0.086s`) and all 23 packages in `CGO_ENABLED=0 go test -count=1 ./...` passed (`0` failures, `0` skips).
+    - [x] **Drill 3 — Native macOS `darwin/arm64` (`Darwin 27.3.0`, `go1.27.5`) (PASS at `56fb72b`):** `TestSocket/peer-credentials` (`0.543s`) and all 23 packages in `CGO_ENABLED=0 go test -count=1 ./...` passed (`0` failures, `0` skips; `DRILL3_NATIVE_Darwin_COMPLETE`).
+  - **Remaining defect (still open):** Native **FreeBSD** hardware qualification for Drill 3 (`CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker` and `CGO_ENABLED=0 go test -count=1 ./...`) has not yet been executed.
+  - **Expected vs observed:** Expected real sanitized external execution evidence for all Drill 1–3 targets on `#40` and in `.progress/` before closing `#40`, `#41`, and `P13`. Observed: Drills 1, 2, Drill 3 OpenBSD 8.0, and Drill 3 macOS `darwin/arm64` verified PASS; native FreeBSD remains honestly open pending target hardware.
+  - **Required to close:** Execute `sh tools/qualification/drill3_native_bsd_macos.sh` on native FreeBSD, post sanitized evidence on `#40`, append a `.progress/milestone/M007.*.md` entry, close `#40`, and run final `ndx-verify-phase P13`.
 
 ## Verified fixed (awaiting full phase clearance)
 
