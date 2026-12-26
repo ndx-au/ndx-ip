@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T05:49:44Z",
+  "reconciled_at": "2026-12-26T06:34:24Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "db4d627e5137d0d3a82b596f2c58b4728089c255baa766656b477ee66cf0c396",
   "phases": {
@@ -697,9 +697,9 @@
     "P13": {
       "milestone": "M7",
       "title": "Structured observability, reproducible releases, and thin broker SDKs",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
-      "earliest_eligible_slice": "P13-S01",
+      "earliest_eligible_slice": "P13-S04",
       "required_slices": [
         {
           "id": "P13-S01",
@@ -707,11 +707,13 @@
           "issue_number": 37,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/37",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T05:49:18Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T06:33:55Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/37#issuecomment-8086681026"
+          ],
           "blocking_evidence": []
         },
         {
@@ -722,11 +724,13 @@
           "depends_on": [
             "P13-S01"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T05:49:20Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T06:33:59Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/38#issuecomment-8086682030"
+          ],
           "blocking_evidence": []
         },
         {
@@ -735,11 +739,13 @@
           "issue_number": 39,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/39",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T05:49:21Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T06:34:02Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/39#issuecomment-8086682843"
+          ],
           "blocking_evidence": []
         },
         {
@@ -754,10 +760,14 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T05:49:23Z",
-          "comments_count": 0,
-          "verification_evidence": [],
-          "blocking_evidence": []
+          "updated_at": "2026-12-26T06:34:04Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8086683757"
+          ],
+          "blocking_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8086683757"
+          ]
         },
         {
           "id": "P13-S05",
@@ -772,14 +782,18 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T05:49:24Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "updated_at": "2026-12-26T06:34:05Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/41#issuecomment-8086684133"
+          ],
           "blocking_evidence": []
         }
       ],
-      "flags": [],
-      "notes": "Composed 2026-12-26 across five slices (#37-#41); P13-S01 (#37) and P13-S03 (#39) are unblocked on disjoint packages. P13-S04 (#40) explicitly separates automatable drill scripts/runbooks from externally owned multi-host NAT, separate-UID, and native OpenBSD/FreeBSD/macOS execution."
+      "flags": [
+        "external_qualification_blocked:P13-S04"
+      ],
+      "notes": "P13-S01 (#37, 1a979ae), P13-S02 (#38, f25a224), and P13-S03 (#39, b973a35) implemented, verified at 1b1e413, and closed as completed. P13-S04 (#40, 1b1e413) delivered validated drill scripts (tools/qualification/) and runbook (docs/qualification-drills.md) and remains OPEN with EXTERNAL_QUALIFICATION_REQUIRED awaiting multi-account separate-UID, multi-host NAT, and native OpenBSD/FreeBSD/macOS execution. P13-S05 (#41) remains OPEN for independent ndx-verify-phase P13."
     }
   },
   "flags": {
