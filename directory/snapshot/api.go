@@ -290,8 +290,7 @@ func (a *API) ServeHTTP(dst http.ResponseWriter, r *http.Request) {
 				dst.WriteHeader(409)
 				return
 			}
-		}
-		if err := a.SetAdmins(parsed); err != nil {
+		} else if err := a.SetAdmins(parsed); err != nil {
 			dst.WriteHeader(400)
 			return
 		}

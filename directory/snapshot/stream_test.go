@@ -957,6 +957,340 @@ func TestDynamicViewersMappingsAndAdminRotation(t *testing.T) {
 	}
 }
 
+type orderedRuntimeWriter struct {
+	store        *state.Store
+	mu           sync.Mutex
+	calls        int
+	onAdmins     func([][32]byte)
+	firstApplied chan struct{}
+	releaseFirst chan struct{}
+}
+
+func (w *orderedRuntimeWriter) Submit(ctx context.Context, m state.Mutation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return w.store.Commit(m)
+}
+
+func (w *orderedRuntimeWriter) Barrier(ctx context.Context) error { return ctx.Err() }
+
+func (w *orderedRuntimeWriter) SubmitMappings(ctx context.Context, mappings []enrollment.Mapping, now uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return w.store.SetMappings(mappings, now)
+}
+
+func (w *orderedRuntimeWriter) SubmitAdmins(ctx context.Context, admins [][32]byte) error {
+	w.mu.Lock()
+	w.calls++
+	call := w.calls
+	w.onAdmins(slices.Clone(admins))
+	w.mu.Unlock()
+	if call == 1 {
+		close(w.firstApplied)
+		select {
+		case <-w.releaseFirst:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func TestConcurrentAdminRotationPreservesCommitOrder(t *testing.T) {
+	t.Run("delayed-runtime-writer", func(t *testing.T) {
+		f := setup(t, 2)
+		s := f.open(t)
+		check(t, s.Commit(f.mutation(t)))
+
+		serverCert, _ := cert(t)
+		admin1Cert, admin1SPKI := cert(t)
+		admin2Cert, admin2SPKI := cert(t)
+		roots := x509.NewCertPool()
+		for _, c := range []tls.Certificate{serverCert, admin1Cert, admin2Cert} {
+			roots.AddCert(c.Leaf)
+		}
+
+		rw := &orderedRuntimeWriter{
+			store:        s,
+			firstApplied: make(chan struct{}),
+			releaseFirst: make(chan struct{}),
+		}
+		api := &snapshot.API{
+			Mode:   2,
+			Store:  s,
+			Writer: rw,
+			Admins: map[[32]byte]bool{admin1SPKI: true},
+		}
+		rw.onAdmins = func(admins [][32]byte) {
+			_ = api.SetAdmins(admins)
+		}
+		p := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+		srv := &http.Server{Handler: api, TLSConfig: consensus.TLS(serverCert, roots)}
+		go srv.ServeTLS(p, "", "")
+		t.Cleanup(func() { srv.Close() })
+
+		makeClient := func(c tls.Certificate) *http.Client {
+			hc := &http.Client{
+				Transport: &http.Transport{
+					DialContext:       p.dial,
+					TLSClientConfig:   consensus.TLS(c, roots),
+					ForceAttemptHTTP2: true,
+				},
+				Timeout: 5 * time.Second,
+			}
+			t.Cleanup(hc.CloseIdleConnections)
+			return hc
+		}
+		admin1 := makeClient(admin1Cert)
+		admin2 := makeClient(admin2Cert)
+
+		const baseURL = "https://directory.example"
+		admin1Hex := hex.EncodeToString(admin1SPKI[:])
+		admin2Hex := hex.EncodeToString(admin2SPKI[:])
+		body1, err := json.Marshal(map[string]any{"admins": []string{admin1Hex, admin2Hex}})
+		check(t, err)
+		body2, err := json.Marshal(map[string]any{"admins": []string{admin2Hex}})
+		check(t, err)
+
+		// Request #1 commits [admin1, admin2], applies via onAdmins, then pauses before returning.
+		req1Done := make(chan int, 1)
+		req1Err := make(chan error, 1)
+		go func() {
+			resp, err := admin1.Post(baseURL+"/v3/admins", "application/json", bytes.NewReader(body1))
+			if err != nil {
+				req1Err <- err
+				return
+			}
+			resp.Body.Close()
+			req1Done <- resp.StatusCode
+		}()
+
+		select {
+		case <-rw.firstApplied:
+		case err := <-req1Err:
+			t.Fatalf("request #1 failed early: %v", err)
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for commit #1")
+		}
+
+		// Request #2 commits [admin2] (revoking admin1) and completes while request #1 is still in flight.
+		resp2, err := admin2.Post(baseURL+"/v3/admins", "application/json", bytes.NewReader(body2))
+		check(t, err)
+		resp2.Body.Close()
+		if resp2.StatusCode != 204 {
+			t.Fatalf("request #2 POST /v3/admins returned %d, want 204", resp2.StatusCode)
+		}
+
+		// Resume request #1; its late return MUST NOT overwrite API.Admins with stale [admin1, admin2].
+		close(rw.releaseFirst)
+		select {
+		case code := <-req1Done:
+			if code != 204 {
+				t.Fatalf("request #1 POST /v3/admins returned %d, want 204", code)
+			}
+		case err := <-req1Err:
+			t.Fatalf("request #1 failed: %v", err)
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for request #1 completion")
+		}
+
+		// Revoked admin1 must receive HTTP 403; active admin2 must receive HTTP 204 and admin_count == 1.
+		for _, path := range []string{"/v3/mappings", "/v3/admins"} {
+			rRevoked, err := admin1.Post(baseURL+path, "application/json", strings.NewReader(`{"mappings":[]}`))
+			check(t, err)
+			rRevoked.Body.Close()
+			if rRevoked.StatusCode != 403 {
+				t.Fatalf("revoked admin1 POST %s returned %d after late-resuming commit #1, want 403", path, rRevoked.StatusCode)
+			}
+		}
+		rActive, err := admin2.Post(baseURL+"/v3/mappings", "application/json", strings.NewReader(`{"mappings":[]}`))
+		check(t, err)
+		rActive.Body.Close()
+		if rActive.StatusCode != 204 {
+			t.Fatalf("active admin2 POST /v3/mappings returned %d, want 204", rActive.StatusCode)
+		}
+		rDiag, err := admin2.Get(baseURL + "/v3/diagnostics")
+		check(t, err)
+		var diag map[string]int64
+		check(t, json.NewDecoder(rDiag.Body).Decode(&diag))
+		rDiag.Body.Close()
+		if rDiag.StatusCode != 200 || diag["admin_count"] != 1 {
+			t.Fatalf("unexpected diagnostics after concurrent rotation: status=%d diag=%v", rDiag.StatusCode, diag)
+		}
+	})
+
+	t.Run("mode2-raft-convergence", func(t *testing.T) {
+		f := setup(t, 2)
+		serverCert, _ := cert(t)
+		admin1Cert, admin1SPKI := cert(t)
+		admin2Cert, admin2SPKI := cert(t)
+		roots := x509.NewCertPool()
+		for _, c := range []tls.Certificate{serverCert, admin1Cert, admin2Cert} {
+			roots.AddCert(c.Leaf)
+		}
+
+		ids := []uint64{1, 2, 3}
+		raftCerts := map[uint64]tls.Certificate{}
+		raftPins := map[uint64][32]byte{}
+		raftHosts := map[uint64]string{}
+		raftPipes := map[string]*pipes{}
+		raftRoots := x509.NewCertPool()
+		for _, id := range ids {
+			raftCerts[id], raftPins[id] = cert(t)
+			raftRoots.AddCert(raftCerts[id].Leaf)
+			raftHosts[id] = fmt.Sprintf("directory.example:%d", 9600+id)
+			raftPipes[raftHosts[id]] = &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+		}
+		nodes := map[uint64]*consensus.Node{}
+		stores := map[uint64]*state.Store{}
+		apis := map[uint64]*snapshot.API{}
+		apiPipes := map[uint64]*pipes{}
+		for _, id := range ids {
+			rcfg := consensus.TLS(raftCerts[id], raftRoots)
+			h := &consensus.HTTPS{
+				ID:     id,
+				Hosts:  raftHosts,
+				Pins:   raftPins,
+				Config: rcfg.Clone(),
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return raftPipes[addr].dial(ctx, network, addr)
+				},
+			}
+			stores[id] = f.open(t)
+			n, err := consensus.Start(filepath.Join(t.TempDir(), "raft"), id, ids, stores[id], h)
+			check(t, err)
+			h.Node = n
+			nodes[id] = n
+			t.Cleanup(func() { check(t, n.Close()) })
+			rsrv := &http.Server{Handler: h, TLSConfig: rcfg.Clone()}
+			go rsrv.ServeTLS(raftPipes[raftHosts[id]], "", "")
+			t.Cleanup(func() { rsrv.Close() })
+
+			api := &snapshot.API{
+				Mode:   2,
+				RaftID: id,
+				Leader: n.Leader,
+				Store:  stores[id],
+				Writer: n,
+				Admins: map[[32]byte]bool{admin1SPKI: true, admin2SPKI: true},
+			}
+			n.SetAdminHandler(func(admins [][32]byte) {
+				_ = api.SetAdmins(admins)
+			})
+			apis[id] = api
+			ap := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+			apiPipes[id] = ap
+			asrv := &http.Server{Handler: api, TLSConfig: consensus.TLS(serverCert, roots)}
+			go asrv.ServeTLS(ap, "", "")
+			t.Cleanup(func() { asrv.Close() })
+		}
+		eventually(t, func() bool { return nodes[1].Leader() != 0 })
+		leaderID := nodes[1].Leader()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		check(t, nodes[leaderID].Submit(ctx, f.mutation(t)))
+		for _, id := range ids {
+			check(t, nodes[id].Barrier(ctx))
+		}
+
+		makeClient := func(c tls.Certificate, pipe *pipes) *http.Client {
+			hc := &http.Client{
+				Transport: &http.Transport{
+					DialContext:       pipe.dial,
+					TLSClientConfig:   consensus.TLS(c, roots),
+					ForceAttemptHTTP2: true,
+				},
+				Timeout: 5 * time.Second,
+			}
+			t.Cleanup(hc.CloseIdleConnections)
+			return hc
+		}
+
+		const baseURL = "https://directory.example"
+		admin1Hex := hex.EncodeToString(admin1SPKI[:])
+		admin2Hex := hex.EncodeToString(admin2SPKI[:])
+		bothBody, err := json.Marshal(map[string]any{"admins": []string{admin1Hex, admin2Hex}})
+		check(t, err)
+		only2Body, err := json.Marshal(map[string]any{"admins": []string{admin2Hex}})
+		check(t, err)
+
+		// Concurrently fire overlapping rotations (both [admin1,admin2] and [admin2]) on the leader.
+		leaderAdmin2 := makeClient(admin2Cert, apiPipes[leaderID])
+		var wg sync.WaitGroup
+		for i := range 8 {
+			body := bothBody
+			if i%2 == 1 {
+				body = only2Body
+			}
+			wg.Add(1)
+			go func(payload []byte) {
+				defer wg.Done()
+				resp, err := leaderAdmin2.Post(baseURL+"/v3/admins", "application/json", bytes.NewReader(payload))
+				if err != nil {
+					t.Errorf("concurrent POST /v3/admins failed: %v", err)
+					return
+				}
+				resp.Body.Close()
+				if resp.StatusCode != 204 {
+					t.Errorf("concurrent POST /v3/admins returned %d, want 204", resp.StatusCode)
+				}
+			}(body)
+		}
+		wg.Wait()
+		for _, id := range ids {
+			check(t, nodes[id].Barrier(ctx))
+		}
+
+		// Every voter's in-memory API.Admins must agree strictly with the final Raft-committed node.Admins().
+		committed := nodes[leaderID].Admins()
+		wantAdmin1Allowed := slices.Contains(committed, admin1SPKI)
+		for _, id := range ids {
+			if !slices.Equal(nodes[id].Admins(), committed) {
+				t.Fatalf("voter %d Admins()=%x != leader %x", id, nodes[id].Admins(), committed)
+			}
+			c1 := makeClient(admin1Cert, apiPipes[id])
+			c2 := makeClient(admin2Cert, apiPipes[id])
+			r1, err := c1.Post(baseURL+"/v3/mappings", "application/json", strings.NewReader(`{"mappings":[]}`))
+			check(t, err)
+			r1.Body.Close()
+			wantStatus := 403
+			if wantAdmin1Allowed {
+				wantStatus = 204
+			}
+			if r1.StatusCode != wantStatus {
+				t.Fatalf("voter %d admin1 status=%d, want %d (committed=%d admins)", id, r1.StatusCode, wantStatus, len(committed))
+			}
+			r2, err := c2.Post(baseURL+"/v3/mappings", "application/json", strings.NewReader(`{"mappings":[]}`))
+			check(t, err)
+			r2.Body.Close()
+			if r2.StatusCode != 204 {
+				t.Fatalf("voter %d admin2 status=%d, want 204", id, r2.StatusCode)
+			}
+		}
+
+		// Final explicit revocation to [admin2] ensures admin1 is rejected across all 3 voters.
+		resp, err := leaderAdmin2.Post(baseURL+"/v3/admins", "application/json", bytes.NewReader(only2Body))
+		check(t, err)
+		resp.Body.Close()
+		if resp.StatusCode != 204 {
+			t.Fatalf("final POST /v3/admins returned %d, want 204", resp.StatusCode)
+		}
+		for _, id := range ids {
+			check(t, nodes[id].Barrier(ctx))
+			c1 := makeClient(admin1Cert, apiPipes[id])
+			r1, err := c1.Post(baseURL+"/v3/mappings", "application/json", strings.NewReader(`{"mappings":[]}`))
+			check(t, err)
+			r1.Body.Close()
+			if r1.StatusCode != 403 {
+				t.Fatalf("voter %d revoked admin1 status=%d, want 403", id, r1.StatusCode)
+			}
+		}
+	})
+}
+
 func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
 	f := setup(t, 2)
 	dir := t.TempDir()

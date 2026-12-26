@@ -303,14 +303,37 @@ func TestCompactedAuthorityCheckpoint(t *testing.T) {
 	}
 
 	// 4. Known-bad controls:
+	pinNoTombs := clientPin5000
+	pinNoTombs.Tombstones = nil
+	freshColdPin := coldPin
+	freshColdPin.Denied = nil
+	freshColdPin.Floors = nil
+	freshColdPin.Tombstones = nil
+
 	t.Run("omitted-denied-fails-rollback", func(t *testing.T) {
 		// Client already pinned with revokedDev in Denied; compacted checkpoint at 5010 drops Denied.
 		badNet := *n
 		badNet.Pin.Denied = nil
 		check(badNet.AdvanceMinimum(5010, start+15))
-		badRaw, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, nil, start+16)
+
+		// Matching tombstones ensure online.go's tombstone prefix check passes so ApplyCompacted is decisive.
+		badRawWithTombs, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, tombs, start+16)
 		check(err)
-		_, err = VerifyZone(badRaw, clientPin5000, start+16)
+		_, err = VerifyZone(badRawWithTombs, clientPin5000, start+16)
+		requireWireCode(t, err, w.ROLLBACK)
+
+		// Also verify against a pin carrying historical Denied with Tombstones == nil via VerifyZone and VerifyView.
+		badRawNoTombs, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, nil, start+16)
+		check(err)
+		_, err = VerifyZone(badRawNoTombs, pinNoTombs, start+16)
+		requireWireCode(t, err, w.ROLLBACK)
+
+		badZone, err := VerifyZone(badRawNoTombs, freshColdPin, start+16)
+		check(err)
+		badView, _, err := badZone.Publish(dirKey, w.ID(reader), start+16, Cursor{})
+		check(err)
+		viewPin := pinNoTombs
+		_, err = VerifyView(&viewPin, badView, w.ID(reader), start+16)
 		requireWireCode(t, err, w.ROLLBACK)
 	})
 
@@ -318,15 +341,44 @@ func TestCompactedAuthorityCheckpoint(t *testing.T) {
 		badNet := *n
 		badNet.Pin.Floors = w.Floors{{Kind: 33, Subject: floorSubject, Minimum: 3}}
 		check(badNet.AdvanceMinimum(5010, start+15))
-		badRaw, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, nil, start+16)
+
+		// Matching tombstones ensure ApplyCompacted's floor check is decisive for both lowered and omitted floors.
+		badRawWithTombs, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, tombs, start+16)
 		check(err)
-		_, err = VerifyZone(badRaw, clientPin5000, start+16)
+		_, err = VerifyZone(badRawWithTombs, clientPin5000, start+16)
+		requireWireCode(t, err, w.ROLLBACK)
+
+		// Also verify lowered floor against a pin carrying historical Floors with Tombstones == nil via VerifyZone and VerifyView.
+		badRawNoTombs, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, nil, start+16)
+		check(err)
+		_, err = VerifyZone(badRawNoTombs, pinNoTombs, start+16)
+		requireWireCode(t, err, w.ROLLBACK)
+
+		badZoneLower, err := VerifyZone(badRawNoTombs, freshColdPin, start+16)
+		check(err)
+		badViewLower, _, err := badZoneLower.Publish(dirKey, w.ID(reader), start+16, Cursor{})
+		check(err)
+		viewPinLower := pinNoTombs
+		_, err = VerifyView(&viewPinLower, badViewLower, w.ID(reader), start+16)
 		requireWireCode(t, err, w.ROLLBACK)
 
 		badNet.Pin.Floors = nil
-		badRawOmit, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, nil, start+16)
+		badRawOmitTombs, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, tombs, start+16)
 		check(err)
-		_, err = VerifyZone(badRawOmit, clientPin5000, start+16)
+		_, err = VerifyZone(badRawOmitTombs, clientPin5000, start+16)
+		requireWireCode(t, err, w.ROLLBACK)
+
+		badRawOmitNoTombs, err := badNet.OnlineRecords(1, 5010, w.ID{0xcc}, nil, start+16)
+		check(err)
+		_, err = VerifyZone(badRawOmitNoTombs, pinNoTombs, start+16)
+		requireWireCode(t, err, w.ROLLBACK)
+
+		badZoneOmit, err := VerifyZone(badRawOmitNoTombs, freshColdPin, start+16)
+		check(err)
+		badViewOmit, _, err := badZoneOmit.Publish(dirKey, w.ID(reader), start+16, Cursor{})
+		check(err)
+		viewPinOmit := pinNoTombs
+		_, err = VerifyView(&viewPinOmit, badViewOmit, w.ID(reader), start+16)
 		requireWireCode(t, err, w.ROLLBACK)
 	})
 

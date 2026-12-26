@@ -30,6 +30,9 @@ type Writer interface {
 
 // RuntimeWriter replicates runtime directory control state (short-lived relay
 // handle mappings and admin SPKI rotation) without advancing signed Generation.
+// Implementations apply committed admin sets in strict commit order (for
+// example via Node.SetAdminHandler) rather than relying on HTTP callers to
+// apply request-local admin slices after SubmitAdmins returns.
 type RuntimeWriter interface {
 	SubmitMappings(context.Context, []enrollment.Mapping, uint64) error
 	SubmitAdmins(context.Context, [][32]byte) error
@@ -59,20 +62,6 @@ func (s Single) Submit(ctx context.Context, m state.Mutation) error {
 }
 func (Single) Barrier(ctx context.Context) error { return ctx.Err() }
 
-func (s Single) SubmitMappings(ctx context.Context, mappings []enrollment.Mapping, now uint64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return s.Store.SetMappings(mappings, now)
-}
-
-func (Single) SubmitAdmins(ctx context.Context, admins [][32]byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return validateAdmins(admins)
-}
-
 func validateAdmins(admins [][32]byte) error {
 	if len(admins) == 0 {
 		return broken
@@ -92,6 +81,7 @@ type Transport interface{ Send(uint64, []byte) }
 
 type Node struct {
 	mu             sync.RWMutex
+	adminMu        sync.Mutex
 	id             uint64
 	voters         []uint64
 	peers          map[uint64]Voter
@@ -539,6 +529,8 @@ type command struct {
 // SetAdminHandler registers a callback invoked whenever replicated admin SPKI
 // rotation commits (and immediately if a rotated admin set was restored from disk).
 func (n *Node) SetAdminHandler(fn func([][32]byte)) {
+	n.adminMu.Lock()
+	defer n.adminMu.Unlock()
 	n.mu.Lock()
 	n.onAdmins = fn
 	existing := slices.Clone(n.admins)
@@ -642,6 +634,7 @@ func (n *Node) ready(rd raft.Ready) error {
 							return err
 						}
 						copied := slices.Clone(cmd.Admins)
+						n.adminMu.Lock()
 						n.mu.Lock()
 						n.admins = copied
 						handler := n.onAdmins
@@ -649,6 +642,7 @@ func (n *Node) ready(rd raft.Ready) error {
 						if handler != nil {
 							handler(slices.Clone(copied))
 						}
+						n.adminMu.Unlock()
 					}
 				default:
 					var err error
