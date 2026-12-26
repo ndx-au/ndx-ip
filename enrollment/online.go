@@ -397,6 +397,15 @@ func VerifyView(pin *Pin, raw [][]byte, dev w.ID, now uint64) (map[w.ID]w.Record
 // Authority returns a copy of the current root checkpoint for cold sync.
 func (z *Zone) Authority() ([]byte, error) { return z.graph.records[z.Pin.Checkpoint].Marshal() }
 
+// ManifestMinimum returns the root-signed compacted checkpoint floor from the
+// committed NetworkManifest (always >= 1).
+func (z *Zone) ManifestMinimum() uint64 {
+	if z == nil || z.graph == nil || z.graph.manifest.Minimum == 0 {
+		return 1
+	}
+	return uint64(z.graph.manifest.Minimum)
+}
+
 // Checkpoint signs the full zone for the durable archive, never for viewers.
 func (z *Zone) Checkpoint(key crypto.KeyPair, previous w.ID) ([]byte, w.ID, error) {
 	p := z.Pin

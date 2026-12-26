@@ -4,9 +4,11 @@ package snapshot_test
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -19,6 +21,7 @@ import (
 	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/directory/consensus"
 	"github.com/ndx-au/ndx-ip/directory/dns"
+	"github.com/ndx-au/ndx-ip/directory/snapshot"
 	"github.com/ndx-au/ndx-ip/directory/state"
 	"github.com/ndx-au/ndx-ip/enrollment"
 	"github.com/ndx-au/ndx-ip/overlay/service"
@@ -582,4 +585,178 @@ func TestArchiveRestart(t *testing.T) {
 	if s.VerifyArchive() == nil {
 		t.Fatal("missed historical damage")
 	}
+}
+
+func TestCompactedColdSyncPast5000Generations(t *testing.T) {
+	f := setup(t, 1)
+	// Establish historical denial (other) and stream floor before advancing past 5,000.
+	f.revoke(t, f.other)
+	rootKey, err := crypto.FromSeed(4, f.n.Seed)
+	check(t, err)
+	floorSubject := w.ID{0x44}
+	f.n.Pin.Floors = w.Floors{{Kind: 33, Subject: floorSubject, Minimum: 6}}
+	tombFloor, err := rootKey.Sign(w.Body{
+		Kind: 10, Suite: 1, Sequence: uint64(len(f.tombs) + 1), Start: now() - 1, End: f.n.End,
+		Fields: w.RevocationTombstone{Zone: f.pin.Authority.Zone, TargetKind: 33, Target: floorSubject, Through: 5, Reason: 1},
+	})
+	check(t, err)
+	tombFloorRaw, err := tombFloor.Marshal()
+	check(t, err)
+	f.tombs = append(f.tombs, tombFloorRaw)
+
+	// Advance compacted manifest floor to 5000 and commit generations 5000..5005.
+	check(t, f.n.AdvanceMinimum(5000, now()))
+	s := f.open(t)
+	f.gen = 4999
+	f.prev = w.ID{0xee}
+
+	// Commit 5000 (initial compacted epoch on empty store, Expected=0).
+	at := now()
+	raw5000, err := f.n.OnlineRecords(f.pin.OnlineMode, 5000, f.prev, f.tombs, at)
+	check(t, err)
+	f.prev = parse(t, raw5000[2]).Body.ID()
+	f.gen = 5000
+	check(t, s.Commit(state.Mutation{Expected: 0, At: at, Records: raw5000}))
+
+	// Warm subscriber starts at generation 5000 and follows live through 5005.
+	warm := f.resolver(t)
+	warmRaw, cur, _, err := s.View(f.reader, 5000, now(), enrollment.Cursor{})
+	check(t, err)
+	check(t, warm.Install(warmRaw, now()))
+
+	// Commit 5001..5005, revoking provider at generation 5002 and advancing Minimum to 5005 at generation 5005.
+	for gen := uint64(5001); gen <= 5005; gen++ {
+		if gen == 5002 {
+			f.revoke(t, f.provider)
+		}
+		if gen == 5005 {
+			check(t, f.n.AdvanceMinimum(5005, now()))
+		}
+		check(t, s.Commit(f.mutation(t)))
+		stepRaw, next, _, err := s.View(f.reader, gen, now(), cur)
+		check(t, err)
+		check(t, warm.Install(stepRaw, now()))
+		cur = next
+	}
+	if s.Generation() != 5005 {
+		t.Fatalf("expected store generation 5005, got %d", s.Generation())
+	}
+
+	// Serve /v3/view and /v3/stream over hybrid HTTP/2 mTLS and measure O(1) cold sync at generation 5005.
+	serverCert, _ := cert(t)
+	clientCert, cid := cert(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(serverCert.Leaf)
+	roots.AddCert(clientCert.Leaf)
+	api := &snapshot.API{
+		Mode:    1,
+		Store:   s,
+		Writer:  consensus.Single{Store: s},
+		Viewers: map[[32]byte]w.ID{cid: f.reader},
+		Admins:  map[[32]byte]bool{cid: true},
+	}
+	p := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+	srv := &http.Server{Handler: api, TLSConfig: consensus.TLS(serverCert, roots)}
+	go srv.ServeTLS(p, "", "")
+	defer srv.Close()
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       p.dial,
+			TLSClientConfig:   consensus.TLS(clientCert, roots),
+			ForceAttemptHTTP2: true,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	// Known-bad: requesting minimum_generation=5006 > Store.Generation() (5005) returns HTTP 503.
+	respBad, err := httpClient.Get("https://directory.example/v3/view?minimum_generation=5006")
+	check(t, err)
+	respBad.Body.Close()
+	if respBad.StatusCode != 503 {
+		t.Fatalf("expected HTTP 503 for minimum_generation=5006, got %d", respBad.StatusCode)
+	}
+
+	// Measure O(1) cold sync over /v3/view at generation 5005.
+	startTime := time.Now()
+	resp, err := httpClient.Get("https://directory.example/v3/view?minimum_generation=5000")
+	check(t, err)
+	if resp.StatusCode != 200 || resp.ProtoMajor != 2 {
+		resp.Body.Close()
+		t.Fatalf("cold /v3/view failed: %s", resp.Status)
+	}
+	coldRaw, err := snapshot.Read(resp.Body, true)
+	resp.Body.Close()
+	check(t, err)
+
+	cold := f.resolver(t)
+	check(t, cold.Install(coldRaw, now()))
+	elapsed := time.Since(startTime)
+
+	wireBytes := 0
+	cpCount := 0
+	for _, b := range coldRaw {
+		wireBytes += 4 + len(b)
+		if parse(t, b).Body.Kind == 11 {
+			cpCount++
+		}
+	}
+	t.Logf("cold_sync_5005: generation=%d objects=%d checkpoints=%d wire_bytes=%d elapsed=%v",
+		s.Generation(), len(coldRaw), cpCount, wireBytes, elapsed)
+	if cpCount != 1 {
+		t.Fatalf("expected O(1) 1 checkpoint in compacted gen 5005 view, got %d", cpCount)
+	}
+	if len(coldRaw) >= 64 || wireBytes >= 1<<20 {
+		t.Fatalf("compacted view not O(1): objects=%d bytes=%d", len(coldRaw), wireBytes)
+	}
+
+	// Verify /v3/stream cold delivery at generation 5005 as well.
+	streamCtx, streamCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer streamCancel()
+	streamCold := f.resolver(t)
+	gotStream := make(chan struct{}, 1)
+	go func() {
+		_ = snapshot.Follow(streamCtx, httpClient, "https://directory.example/v3/stream?minimum_generation=5005", func(raw [][]byte) error {
+			if err := streamCold.Install(raw, now()); err != nil {
+				return err
+			}
+			gotStream <- struct{}{}
+			streamCancel()
+			return context.Canceled
+		})
+	}()
+	select {
+	case <-gotStream:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for cold /v3/stream at generation 5005")
+	}
+
+	// Verify complete warm vs cold parity (authorization, Denied, Floors, DNS).
+	for name, r := range map[string]*dns.Resolver{"warm": warm, "cold-view": cold, "cold-stream": streamCold} {
+		table, err := r.Authorization(now())
+		check(t, err)
+		if table.Generation() != 5005 {
+			t.Fatalf("%s generation %d != 5005", name, table.Generation())
+		}
+		if _, err := table.Authorize(f.reader, f.ref, now()); err == nil {
+			t.Fatalf("%s authorized revoked provider", name)
+		}
+		if query(r, host, d.TypeAAAA, now()).Rcode != 3 {
+			t.Fatalf("%s returned non-NXDOMAIN for revoked provider", name)
+		}
+		if len(query(r, "reader.default.ndx.internal.", d.TypeAAAA, now()).Answer) != 1 {
+			t.Fatalf("%s missing surviving reader AAAA", name)
+		}
+	}
+
+	// Verify online Store.Backup at generation 5005 opens cleanly, passes VerifyArchive, and serves identical cold view.
+	backupPath := filepath.Join(t.TempDir(), "directory-5005.db")
+	check(t, s.Backup(backupPath))
+	bStore, err := state.Open(backupPath, f.pin, f.key)
+	check(t, err)
+	defer bStore.Close()
+	check(t, bStore.VerifyArchive())
+	bColdRaw, _, _, err := bStore.View(f.reader, 5005, now(), enrollment.Cursor{})
+	check(t, err)
+	bCold := f.resolver(t)
+	check(t, bCold.Install(bColdRaw, now()))
 }

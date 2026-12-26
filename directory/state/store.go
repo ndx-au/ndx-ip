@@ -10,6 +10,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -172,7 +174,7 @@ func (s *Store) loadTip(tx *bolt.Tx) error {
 	if len(entry) < proofOffset || sha256.Sum256(entry) != r.Head {
 		return invalid
 	}
-	if r.Pin.Generation > 1 {
+	if r.Prior.Checkpoint != (w.ID{}) {
 		s.zone = &enrollment.Zone{Pin: r.Prior}
 	}
 	var m Mutation
@@ -267,6 +269,49 @@ func (s *Store) VerifyArchive() error {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Backup writes a consistent read-only bbolt snapshot to dstPath with 0600
+// permissions via an atomic temp-file and rename in the destination directory.
+func (s *Store) Backup(dstPath string) error {
+	if dstPath == "" {
+		return invalid
+	}
+	dir := filepath.Dir(dstPath)
+	tmp, err := os.CreateTemp(dir, ".ndx-ipd-backup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	s.mu.RLock()
+	err = s.db.View(func(tx *bolt.Tx) error {
+		return tx.CopyFile(tmpPath, 0600)
+	})
+	s.mu.RUnlock()
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
 func (s *Store) Generation() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -362,7 +407,11 @@ func (s *Store) validate(b *bolt.Bucket, m Mutation) (*enrollment.Zone, []byte, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if z.Pin.Generation != gen+1 {
+	if gen == 0 {
+		if z.Pin.Generation != 1 && !(z.ManifestMinimum() > 1 && z.Pin.Generation == z.ManifestMinimum()) {
+			return nil, nil, w.Fail(w.ROLLBACK, "checkpoint sequence")
+		}
+	} else if z.Pin.Generation != gen+1 {
 		return nil, nil, w.Fail(w.ROLLBACK, "checkpoint sequence")
 	}
 	cp, id, err := z.Checkpoint(s.key, p.Snapshot)
@@ -430,15 +479,23 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 		c = enrollment.Cursor{}
 	}
 	raw, next, err := z.Publish(s.key, dev, now, c, s.mappings...)
-	if err == nil && c.Generation == 0 && z.Pin.Generation > 1 {
-		if z.Pin.Generation > 4096 {
+	if err == nil && c.Generation == 0 && z.Pin.Generation >= 1 {
+		start := max(uint64(1), z.ManifestMinimum())
+		if start > z.Pin.Generation {
+			return nil, c, changed, w.Fail(w.ROLLBACK, "compaction floor")
+		}
+		tailLen := z.Pin.Generation - start
+		if tailLen > 4096 {
 			return nil, c, changed, w.Fail(w.LIMIT, "history")
 		}
-		prefix := make([][]byte, z.Pin.Generation-1)
+		var prefix [][]byte
+		if tailLen > 0 {
+			prefix = make([][]byte, tailLen)
+		}
 		err = s.db.View(func(tx *bolt.Tx) error {
 			proofs := tx.Bucket(tip).Bucket(history)
 			size := 0
-			for i := z.Pin.Generation; i > 0; i-- {
+			for i := z.Pin.Generation; i >= start; i-- {
 				entry := proofs.Get(index(i))
 				if len(entry) < proofOffset || sha256.Sum256(entry) != head {
 					return invalid
@@ -449,7 +506,7 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 					if size > enrollment.MaxBundle {
 						return w.Fail(w.LIMIT, "history")
 					}
-					prefix[i-1] = bytes.Clone(entry[proofOffset:])
+					prefix[i-start] = bytes.Clone(entry[proofOffset:])
 				}
 			}
 			return nil
@@ -457,7 +514,9 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 		if err != nil {
 			return nil, c, changed, err
 		}
-		raw = append(prefix, raw...)
+		if len(prefix) > 0 {
+			raw = append(prefix, raw...)
+		}
 	}
 	size := 0
 	for _, b := range raw {
