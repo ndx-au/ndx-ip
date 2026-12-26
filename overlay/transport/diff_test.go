@@ -5,11 +5,15 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -709,4 +713,422 @@ func TestEngineApplyViewGenerationBumpPreservesUnaffectedStream(t *testing.T) {
 	// Peer B's stream must be terminated immediately while Peer A's stream survives!
 	assertStreamClosed(t, bSC, "revoked Peer B ApplyView server stream")
 	exchangeStreamFrame(t, aCC, aSC, []byte("view-a-survives-generation-bump"))
+}
+
+func pqPeerEpoch(e *Engine, peer w.ID) (uint64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ps, ok := e.pqPeers[peer]
+	if !ok {
+		return 0, false
+	}
+	return ps.epoch, ps.installed
+}
+
+func TestEnginePQStrictLiveDiffWithRosenpassFileProvider(t *testing.T) {
+	start := now() - 10
+	n, err := enrollment.InitProfile(start, w.ProfilePQStrict)
+	check(t, err)
+	initPin := n.Pin
+	srvID, err := n.Enroll("default", "provider", start)
+	check(t, err)
+	aID, err := n.Enroll("default", "alpha", start)
+	check(t, err)
+	bID, err := n.Enroll("default", "beta", start)
+	check(t, err)
+	check(t, n.AddService("provider", "stream", 8443, start))
+	check(t, n.Grant("alpha", "provider", start))
+	check(t, n.GrantService("alpha", "provider", "stream", start))
+	check(t, n.Grant("beta", "provider", start))
+	check(t, n.GrantService("beta", "provider", "stream", start))
+
+	bundle1, err := n.Build(start)
+	check(t, err)
+
+	dir := t.TempDir()
+	pathSrvA := filepath.Join(dir, "srv-a.psk")
+	pathASrv := filepath.Join(dir, "a-srv.psk")
+	pathSrvB := filepath.Join(dir, "srv-b.psk")
+	pathBSrv := filepath.Join(dir, "b-srv.psk")
+	pathSrvC := filepath.Join(dir, "srv-c.psk")
+	pathCSrv := filepath.Join(dir, "c-srv.psk")
+
+	writePSKPair := func(p1, p2 string) [32]byte {
+		psk := randomNonZeroPSK(t)
+		data := []byte(base64.StdEncoding.EncodeToString(psk[:]) + "\n")
+		writeAtomicKeyFile(t, dir, p1, data, 0600)
+		writeAtomicKeyFile(t, dir, p2, data, 0600)
+		return psk
+	}
+
+	pskA1 := writePSKPair(pathSrvA, pathASrv)
+	pskB1 := writePSKPair(pathSrvB, pathBSrv)
+
+	provSrv := &RosenpassFileProvider{
+		Files: map[w.ID]string{
+			w.ID(aID): pathSrvA,
+			w.ID(bID): pathSrvB,
+		},
+		PollInterval: 20 * time.Millisecond,
+		MaxAge:       2 * time.Minute,
+	}
+	provA := &RosenpassFileProvider{
+		Files:        map[w.ID]string{w.ID(srvID): pathASrv},
+		PollInterval: 20 * time.Millisecond,
+		MaxAge:       2 * time.Minute,
+	}
+	provB := &RosenpassFileProvider{
+		Files:        map[w.ID]string{w.ID(srvID): pathBSrv},
+		PollInterval: 20 * time.Millisecond,
+		MaxAge:       2 * time.Minute,
+	}
+
+	sw := newHub()
+	bSrv, bA, bB := sw.bind(56001), sw.bind(56002), sw.bind(56003)
+
+	srvEng, err := Open(Config{
+		Device: w.ID(srvID), WG: n.Nodes[0].WG, TLS: n.Nodes[0].TLS, Pin: initPin, Bind: bSrv,
+		Endpoints: map[w.ID]netip.AddrPort{w.ID(aID): bA.addr, w.ID(bID): bB.addr},
+		PQPSK:     provSrv,
+	}, bundle1)
+	check(t, err)
+	t.Cleanup(func() { srvEng.Close() })
+
+	aEng, err := Open(Config{
+		Device: w.ID(aID), WG: n.Nodes[1].WG, TLS: n.Nodes[1].TLS, Pin: initPin, Bind: bA,
+		Endpoints: map[w.ID]netip.AddrPort{w.ID(srvID): bSrv.addr},
+		PQPSK:     provA,
+	}, bundle1)
+	check(t, err)
+	t.Cleanup(func() { aEng.Close() })
+
+	bEng, err := Open(Config{
+		Device: w.ID(bID), WG: n.Nodes[2].WG, TLS: n.Nodes[2].TLS, Pin: initPin, Bind: bB,
+		Endpoints: map[w.ID]netip.AddrPort{w.ID(srvID): bSrv.addr},
+		PQPSK:     provB,
+	}, bundle1)
+	check(t, err)
+	t.Cleanup(func() { bEng.Close() })
+
+	waitPeerEpochAndKey := func(e *Engine, peerID, peerWGKey w.ID, wantEpoch uint64, wantPSK [32]byte, desc string) {
+		t.Helper()
+		wantHex := hex.EncodeToString(wantPSK[:])
+		waitCondition(t, 3*time.Second, desc, func() bool {
+			ep, installed := pqPeerEpoch(e, peerID)
+			if !installed || ep != wantEpoch {
+				return false
+			}
+			got, ok := ipcPeerPSK(t, e, peerWGKey)
+			return ok && got == wantHex
+		})
+	}
+
+	waitPeerEpochAndKey(srvEng, w.ID(aID), aEng.local.Key, 1, pskA1, "srv Peer A epoch 1")
+	waitPeerEpochAndKey(aEng, w.ID(srvID), srvEng.local.Key, 1, pskA1, "Peer A srv epoch 1")
+	waitPeerEpochAndKey(srvEng, w.ID(bID), bEng.local.Key, 1, pskB1, "srv Peer B epoch 1")
+	waitPeerEpochAndKey(bEng, w.ID(srvID), srvEng.local.Key, 1, pskB1, "Peer B srv epoch 1")
+
+	h2Ref := service.ServiceRef{Provider: w.ID(srvID), Name: "inventory", Action: "read", Protocol: 6, Port: 443, Class: 1}
+	tcpRef := service.ServiceRef{Provider: w.ID(srvID), Name: "stream", Action: "read", Protocol: 6, Port: 8443, Class: 1}
+
+	h2L, err := srvEng.Listen(h2Ref)
+	check(t, err)
+	t.Cleanup(func() { h2L.Close() })
+	h2Srv := &http.Server{Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = rw.Write([]byte("rp:" + r.URL.Path))
+	})}
+	go h2Srv.Serve(h2L)
+	t.Cleanup(func() { h2Srv.Close() })
+
+	tcpL, err := srvEng.ListenStream(tcpRef)
+	check(t, err)
+	t.Cleanup(func() { tcpL.Close() })
+	tcpAccepts := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, _, err := tcpL.AcceptVerified()
+			if err != nil {
+				return
+			}
+			tcpAccepts <- c
+		}
+	}()
+
+	var aDials atomic.Int32
+	aTr := &http.Transport{
+		ForceAttemptHTTP2: true,
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			aDials.Add(1)
+			c, _, err := aEng.Dial(ctx, h2Ref)
+			return c, err
+		},
+	}
+	t.Cleanup(aTr.CloseIdleConnections)
+	aHTTP := &http.Client{Transport: aTr}
+	doGet := func(hc *http.Client, path string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://overlay.ndx.internal"+path, nil)
+		check(t, err)
+		resp, err := hc.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		check(t, err)
+		return string(body)
+	}
+
+	if got := doGet(aHTTP, "/epoch1"); got != "rp:/epoch1" || aDials.Load() != 1 {
+		t.Fatalf("Peer A baseline HTTP/2 failed: got=%q dials=%d", got, aDials.Load())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	aTCPClient, _, err := aEng.DialStream(ctx, tcpRef)
+	check(t, err)
+	defer aTCPClient.Close()
+	aTCPServer := <-tcpAccepts
+	defer aTCPServer.Close()
+	exchangeStreamFrame(t, aTCPClient, aTCPServer, []byte("rp-a-epoch1"))
+
+	bTCPClient, _, err := bEng.DialStream(ctx, tcpRef)
+	check(t, err)
+	defer bTCPClient.Close()
+	bTCPServer := <-tcpAccepts
+	defer bTCPServer.Close()
+	exchangeStreamFrame(t, bTCPClient, bTCPServer, []byte("rp-b-epoch1"))
+
+	// Rotate Peer A's Rosenpass key_out file on disk so both sides reach epoch == 2.
+	pskA2 := writePSKPair(pathSrvA, pathASrv)
+	waitPeerEpochAndKey(srvEng, w.ID(aID), aEng.local.Key, 2, pskA2, "srv Peer A epoch 2")
+	waitPeerEpochAndKey(aEng, w.ID(srvID), srvEng.local.Key, 2, pskA2, "Peer A srv epoch 2")
+	exchangeStreamFrame(t, aTCPClient, aTCPServer, []byte("rp-a-epoch2-before-diff"))
+	if got := doGet(aHTTP, "/epoch2-before-diff"); got != "rp:/epoch2-before-diff" || aDials.Load() != 1 {
+		t.Fatalf("Peer A HTTP/2 failed after PSK rotation: got=%q dials=%d", got, aDials.Load())
+	}
+
+	// Generation bump 1: revoke Peer B (wgSetChanged == true -> restarts RosenpassFileProvider.Watch).
+	check(t, n.Revoke(w.ID(bID)))
+	bundle2, err := n.Build(start + 1)
+	check(t, err)
+	check(t, srvEng.ApplyBundle(bundle2))
+	check(t, aEng.ApplyBundle(bundle2))
+	srvEng.mu.Lock()
+	pinAfterB2 := srvEng.pin
+	srvEng.mu.Unlock()
+
+	// Allow multiple Watch poll cycles to run after restart so any epoch regression triggers immediately.
+	time.Sleep(150 * time.Millisecond)
+
+	assertStreamClosed(t, bTCPServer, "revoked Peer B Rosenpass PQ_STRICT stream")
+	if srvEng.dev.LookupPeer(device.NoisePublicKey(bEng.local.Key)) != nil {
+		t.Fatal("revoked Peer B remained in WireGuard after PQ_STRICT diff")
+	}
+	if !srvEng.pqPeerReady(w.ID(aID)) {
+		t.Fatal("unaffected Peer A lost pqPeerReady after Peer B revocation (Rosenpass epoch regression)")
+	}
+	if ep, installed := pqPeerEpoch(srvEng, w.ID(aID)); !installed || ep != 2 {
+		t.Fatalf("Peer A PQ state changed unexpectedly after Peer B revocation: installed=%v epoch=%d want 2", installed, ep)
+	}
+	exchangeStreamFrame(t, aTCPClient, aTCPServer, []byte("rp-a-after-peerB-revoked"))
+	if got := doGet(aHTTP, "/after-peerB-revoked"); got != "rp:/after-peerB-revoked" || aDials.Load() != 1 {
+		t.Fatalf("Peer A HTTP/2 broke after Peer B revocation: got=%q dials=%d", got, aDials.Load())
+	}
+
+	// Generation bump 2: enroll Peer C (second Watch restart) while Peer C's key file does not exist yet.
+	cID, err := n.Enroll("default", "charlie", start+2)
+	check(t, err)
+	check(t, n.Grant("charlie", "provider", start+2))
+	check(t, n.GrantService("charlie", "provider", "stream", start+2))
+	bundle3, err := n.Build(start + 2)
+	check(t, err)
+
+	bC := sw.bind(56004)
+	provC := &RosenpassFileProvider{
+		Files:        map[w.ID]string{w.ID(srvID): pathCSrv},
+		PollInterval: 20 * time.Millisecond,
+		MaxAge:       2 * time.Minute,
+	}
+	cNode := n.Nodes[len(n.Nodes)-1]
+	cEng, err := Open(Config{
+		Device: w.ID(cID), WG: cNode.WG, TLS: cNode.TLS, Pin: pinAfterB2, Bind: bC,
+		Endpoints: map[w.ID]netip.AddrPort{w.ID(srvID): bSrv.addr},
+		PQPSK:     provC,
+	}, bundle3)
+	check(t, err)
+	t.Cleanup(func() { cEng.Close() })
+
+	provSrv.Files[w.ID(cID)] = pathSrvC
+	check(t, srvEng.ApplyBundle(bundle3))
+	check(t, srvEng.SetEndpoints(map[w.ID]netip.AddrPort{
+		w.ID(aID): bA.addr,
+		w.ID(cID): bC.addr,
+	}))
+	check(t, aEng.ApplyBundle(bundle3))
+
+	time.Sleep(150 * time.Millisecond)
+
+	// Peer C must remain blocked fail-closed until its Rosenpass key_out file appears.
+	if srvEng.pqPeerReady(w.ID(cID)) {
+		t.Fatal("newly enrolled Peer C became ready before its Rosenpass key file existed")
+	}
+	if _, _, err := cEng.DialStream(ctx, tcpRef); err == nil {
+		t.Fatal("Peer C dialed before its Rosenpass key file existed")
+	}
+	// Peer A must remain ready at epoch 2 with its original HTTP/2 and TCP streams intact.
+	if !srvEng.pqPeerReady(w.ID(aID)) {
+		t.Fatal("unaffected Peer A lost pqPeerReady after Peer C enrollment")
+	}
+	exchangeStreamFrame(t, aTCPClient, aTCPServer, []byte("rp-a-after-peerC-added"))
+	if got := doGet(aHTTP, "/after-peerC-added"); got != "rp:/after-peerC-added" || aDials.Load() != 1 {
+		t.Fatalf("Peer A HTTP/2 broke after Peer C enrollment: got=%q dials=%d", got, aDials.Load())
+	}
+
+	// Deliver Peer C's key files -> Peer C activates and communicates cleanly.
+	pskC1 := writePSKPair(pathSrvC, pathCSrv)
+	waitPeerEpochAndKey(srvEng, w.ID(cID), cEng.local.Key, 1, pskC1, "srv Peer C epoch 1")
+	waitPeerEpochAndKey(cEng, w.ID(srvID), srvEng.local.Key, 1, pskC1, "Peer C srv epoch 1")
+	cTCPClient, _, err := cEng.DialStream(ctx, tcpRef)
+	check(t, err)
+	defer cTCPClient.Close()
+	cTCPServer := <-tcpAccepts
+	defer cTCPServer.Close()
+	exchangeStreamFrame(t, cTCPClient, cTCPServer, []byte("rp-c-active"))
+
+	// Subsequent PSK rotation for Peer A must advance monotonically to epoch 3 without interrupting Peer A's streams!
+	pskA3 := writePSKPair(pathSrvA, pathASrv)
+	waitPeerEpochAndKey(srvEng, w.ID(aID), aEng.local.Key, 3, pskA3, "srv Peer A epoch 3")
+	waitPeerEpochAndKey(aEng, w.ID(srvID), srvEng.local.Key, 3, pskA3, "Peer A srv epoch 3")
+	exchangeStreamFrame(t, aTCPClient, aTCPServer, []byte("rp-a-epoch3-survives"))
+	if got := doGet(aHTTP, "/epoch3-survives"); got != "rp:/epoch3-survives" || aDials.Load() != 1 {
+		t.Fatalf("Peer A HTTP/2 broke after epoch 3 rotation: got=%q dials=%d", got, aDials.Load())
+	}
+}
+
+func TestRosenpassWatchRestartInvalidationAndGenuineRollback(t *testing.T) {
+	t.Run("stale-or-invalid-key-across-watch-restart-invalidates-fail-closed", func(t *testing.T) {
+		dir := t.TempDir()
+		peerA := w.ID{0xaa, 0x01}
+		pathA := filepath.Join(dir, "peer-a.psk")
+		nowTime := time.Now()
+		var clockMu sync.Mutex
+		curNow := nowTime
+		prov := &RosenpassFileProvider{
+			Files:        map[w.ID]string{peerA: pathA},
+			PollInterval: 10 * time.Millisecond,
+			MaxAge:       30 * time.Second,
+			Clock: func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			},
+		}
+
+		// Watch 1: activate at epoch 1, rotate to epoch 2.
+		psk1 := randomNonZeroPSK(t)
+		writeAtomicKeyFile(t, dir, pathA, psk1[:], 0600)
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		ch1, err := prov.Watch(ctx1, []PQPSKPeer{{Device: peerA}})
+		check(t, err)
+		u1 := <-ch1
+		if !u1.Active || u1.Epoch != 1 || u1.Key != psk1 {
+			t.Fatalf("watch 1 initial update = %+v, want active epoch 1", u1)
+		}
+
+		psk2 := randomNonZeroPSK(t)
+		writeAtomicKeyFile(t, dir, pathA, psk2[:], 0600)
+		u2 := <-ch1
+		if !u2.Active || u2.Epoch != 2 || u2.Key != psk2 {
+			t.Fatalf("watch 1 rotation update = %+v, want active epoch 2", u2)
+		}
+		cancel1()
+
+		// Watch 2: unchanged key must re-emit epoch 2 (not 1).
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		ch2, err := prov.Watch(ctx2, []PQPSKPeer{{Device: peerA}})
+		check(t, err)
+		u3 := <-ch2
+		if !u3.Active || u3.Epoch != 2 || u3.Key != psk2 {
+			t.Fatalf("watch 2 unchanged update = %+v, want active epoch 2", u3)
+		}
+		cancel2()
+
+		// Advance clock past MaxAge before Watch 3 starts -> Watch 3 must immediately emit Active:false (STALE).
+		clockMu.Lock()
+		curNow = nowTime.Add(2 * time.Minute)
+		clockMu.Unlock()
+		ctx3, cancel3 := context.WithCancel(t.Context())
+		defer cancel3()
+		ch3, err := prov.Watch(ctx3, []PQPSKPeer{{Device: peerA}})
+		check(t, err)
+		u4 := <-ch3
+		if u4.Active || u4.Err == nil {
+			t.Fatalf("watch 3 stale key update = %+v, want Active:false error", u4)
+		}
+		requireCode(t, u4.Err, w.STALE)
+
+		// Recover with fresh key file -> epoch must advance monotonically to 3!
+		psk3 := randomNonZeroPSK(t)
+		writeAtomicKeyFile(t, dir, pathA, psk3[:], 0600)
+		check(t, os.Chtimes(pathA, nowTime.Add(2*time.Minute), nowTime.Add(2*time.Minute)))
+		u5 := <-ch3
+		if !u5.Active || u5.Epoch != 3 || u5.Key != psk3 {
+			t.Fatalf("watch 3 recovery update = %+v, want active epoch 3", u5)
+		}
+	})
+
+	t.Run("genuine-epoch-rollback-still-revokes-peer-fail-closed", func(t *testing.T) {
+		start := now() - 10
+		n, err := enrollment.InitProfile(start, w.ProfilePQStrict)
+		check(t, err)
+		aID, err := n.Enroll("default", "alpha", start)
+		check(t, err)
+		srvID, err := n.Enroll("default", "provider", start)
+		check(t, err)
+		check(t, n.AddService("provider", "stream", 8443, start))
+		check(t, n.GrantService("alpha", "provider", "stream", start))
+		bundle, err := n.Build(start)
+		check(t, err)
+
+		pA, pSrv := newMemPQPSKProvider(), newMemPQPSKProvider()
+		sw := newHub()
+		bA, bSrv := sw.bind(56101), sw.bind(56102)
+		aEng, err := Open(Config{
+			Device: w.ID(aID), WG: n.Nodes[0].WG, TLS: n.Nodes[0].TLS, Pin: n.Pin, Bind: bA,
+			Endpoints: map[w.ID]netip.AddrPort{w.ID(srvID): bSrv.addr}, PQPSK: pA,
+		}, bundle)
+		check(t, err)
+		t.Cleanup(func() { aEng.Close() })
+		srvEng, err := Open(Config{
+			Device: w.ID(srvID), WG: n.Nodes[1].WG, TLS: n.Nodes[1].TLS, Pin: n.Pin, Bind: bSrv,
+			Endpoints: map[w.ID]netip.AddrPort{w.ID(aID): bA.addr}, PQPSK: pSrv,
+		}, bundle)
+		check(t, err)
+		t.Cleanup(func() { srvEng.Close() })
+		<-pA.started
+		<-pSrv.started
+
+		// Activate at epoch 2 on both sides and open an active stream.
+		psk2 := randomNonZeroPSK(t)
+		exp := time.Now().Add(2 * time.Minute)
+		pA.send(PQPSKUpdate{Peer: w.ID(srvID), Key: psk2, ExpiresAt: exp, Epoch: 2, Active: true})
+		pSrv.send(PQPSKUpdate{Peer: w.ID(aID), Key: psk2, ExpiresAt: exp, Epoch: 2, Active: true})
+		waitPQReady(t, aEng, w.ID(srvID))
+		waitPQReady(t, srvEng, w.ID(aID))
+
+		ref := service.ServiceRef{Provider: w.ID(srvID), Name: "stream", Action: "read", Protocol: 6, Port: 8443, Class: 1}
+		cc, sc, closePair := openStreamPair(t, aEng, srvEng, ref)
+		defer closePair()
+		exchangeStreamFrame(t, cc, sc, []byte("before-rollback"))
+
+		// Inject genuine regressive epoch (1 < 2) -> must fail validation with ROLLBACK and revoke peer!
+		rollbackUpd := PQPSKUpdate{Peer: w.ID(aID), Key: randomNonZeroPSK(t), ExpiresAt: exp, Epoch: 1, Active: true}
+		requireCode(t, validatePQPSKUpdate(rollbackUpd, true, 2, time.Now()), w.ROLLBACK)
+		pSrv.send(rollbackUpd)
+
+		assertStreamClosed(t, sc, "genuine PQ-PSK epoch rollback")
+		waitCondition(t, 2*time.Second, "Peer A revoked on epoch rollback", func() bool {
+			return !srvEng.pqPeerReady(w.ID(aID)) && srvEng.dev.LookupPeer(device.NoisePublicKey(aEng.local.Key)) == nil
+		})
+	})
 }

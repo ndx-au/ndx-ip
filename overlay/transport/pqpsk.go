@@ -32,6 +32,13 @@ type PQPSKUpdate struct {
 // for the admitted peer set. Implementations must never fall back to classical WireGuard.
 // Watch returns a channel that emits key activations, rotations, or invalidations and
 // closes when ctx is canceled or the provider becomes unavailable.
+//
+// Engine may restart Watch across generation bumps when the admitted peer set changes.
+// Implementations must preserve monotonic per-peer Epoch values across Watch restarts:
+// re-emitting an unchanged active peer's key at its current monotonic Epoch (never
+// regressing below a previously emitted Epoch), advancing Epoch on actual key rotation,
+// and immediately emitting an invalidating update (Active: false or non-nil Err) if a
+// previously active peer's key becomes missing, invalid, stale, or zero.
 type PQPSKProvider interface {
 	Watch(ctx context.Context, peers []PQPSKPeer) (<-chan PQPSKUpdate, error)
 }
@@ -40,6 +47,10 @@ var zeroPQPSK [32]byte
 
 func isZeroPQPSK(key [32]byte) bool {
 	return subtle.ConstantTimeCompare(key[:], zeroPQPSK[:]) == 1
+}
+
+func samePQPSK(a, b [32]byte) bool {
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
 
 // validatePQPSKUpdate enforces strict fail-closed invariants on an incoming PSK update.

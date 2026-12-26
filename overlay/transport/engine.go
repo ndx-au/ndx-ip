@@ -45,6 +45,7 @@ type Config struct {
 type pqPeerState struct {
 	peer      admission.Peer
 	installed bool
+	key       [32]byte
 	expiresAt time.Time
 	epoch     uint64
 	timer     *time.Timer
@@ -365,7 +366,9 @@ func (e *Engine) diffActivate(t *admission.Table, strict bool) error {
 			watchList = append(watchList, PQPSKPeer{Device: newP.Device, WGKey: newP.Key})
 			oldP, ok := oldPeers[id]
 			if ok && sameWGPeer(oldP, newP) {
+				var prevEpoch uint64
 				if ps := e.pqPeers[id]; ps != nil {
+					prevEpoch = ps.epoch
 					ps.peer = newP
 					if ps.installed && !ps.expiresAt.IsZero() && atTime.Before(ps.expiresAt) {
 						newPQPeers[id] = ps
@@ -378,10 +381,11 @@ func (e *Engine) diffActivate(t *admission.Table, strict bool) error {
 					}
 					if ps.installed {
 						ps.installed = false
+						ps.key = [32]byte{}
 						_ = e.dev.IpcSet(fmt.Sprintf("public_key=%x\nremove=true\n", oldP.Key))
 					}
 				}
-				newPQPeers[id] = &pqPeerState{peer: newP}
+				newPQPeers[id] = &pqPeerState{peer: newP, epoch: prevEpoch}
 				continue
 			}
 			wgSetChanged = true
@@ -567,6 +571,7 @@ func (e *Engine) revokePQPeerLocked(peerID w.ID) {
 		ps.timer = nil
 	}
 	ps.expiresAt = time.Time{}
+	ps.key = [32]byte{}
 	if ps.installed {
 		ps.installed = false
 		_ = e.dev.IpcSet(fmt.Sprintf("public_key=%x\nremove=true\n", ps.peer.Key))
@@ -594,23 +599,31 @@ func (e *Engine) applyPQUpdate(ctx context.Context, gen uint64, upd PQPSKUpdate)
 		e.revokePQPeerLocked(upd.Peer)
 		return
 	}
-	var cfg string
-	if !ps.installed {
-		cfg = fmt.Sprintf("public_key=%x\npreshared_key=%x\nallowed_ip=%s\n", ps.peer.Key, upd.Key, ps.peer.AllowedIP)
-		if ep, ok := e.endpoints[ps.peer.Device]; ok {
-			cfg += "endpoint=" + ep.String() + "\n"
+	sameInstalled := ps.installed && upd.Epoch == ps.epoch && samePQPSK(ps.key, upd.Key)
+	if !sameInstalled {
+		var cfg string
+		if !ps.installed {
+			cfg = fmt.Sprintf("public_key=%x\npreshared_key=%x\nallowed_ip=%s\n", ps.peer.Key, upd.Key, ps.peer.AllowedIP)
+			if ep, ok := e.endpoints[ps.peer.Device]; ok {
+				cfg += "endpoint=" + ep.String() + "\n"
+			}
+		} else {
+			// Live PSK rotation without dropping healthy active streams or peer state.
+			cfg = fmt.Sprintf("public_key=%x\npreshared_key=%x\n", ps.peer.Key, upd.Key)
 		}
-	} else {
-		// Live PSK rotation without dropping healthy active streams or peer state.
-		cfg = fmt.Sprintf("public_key=%x\npreshared_key=%x\n", ps.peer.Key, upd.Key)
-	}
-	if err := e.dev.IpcSet(cfg); err != nil {
-		e.revokePQPeerLocked(upd.Peer)
+		if err := e.dev.IpcSet(cfg); err != nil {
+			e.revokePQPeerLocked(upd.Peer)
+			return
+		}
+		ps.installed = true
+		ps.key = upd.Key
+		ps.epoch = upd.Epoch
+	} else if !upd.ExpiresAt.After(ps.expiresAt) && ps.timer != nil {
+		// Same-epoch/key re-emission (e.g. after Watch restart) with no expiry extension:
+		// keep installed WireGuard peer, filter clearance, and timer untouched.
 		return
 	}
-	ps.installed = true
 	ps.expiresAt = upd.ExpiresAt
-	ps.epoch = upd.Epoch
 	e.gate.setPeerPSK(upd.Peer, upd.ExpiresAt)
 	if ps.timer != nil {
 		ps.timer.Stop()

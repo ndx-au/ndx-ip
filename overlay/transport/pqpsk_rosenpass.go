@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,11 +35,20 @@ const (
 // owned by the effective UID with private (0600 or stricter) permissions,
 // decoded as either a 32-byte raw PSK or standard base64-encoded 32-byte PSK
 // (optional trailing newline), checked non-zero, and bounded by MaxAge.
+//
+// Per-peer monotonic epoch and file metadata persist across Watch restarts so
+// live generation diffing re-emits unchanged active keys at their current epoch
+// without regressing to epoch 1, advances epoch on actual rotation, and
+// immediately invalidates peers whose key file becomes missing, stale, invalid,
+// or zero.
 type RosenpassFileProvider struct {
 	Files        map[w.ID]string
 	PollInterval time.Duration
 	MaxAge       time.Duration
 	Clock        func() time.Time
+
+	mu    sync.Mutex
+	state map[w.ID]*rosenpassPeerMeta
 }
 
 var _ PQPSKProvider = (*RosenpassFileProvider)(nil)
@@ -52,8 +62,28 @@ type rosenpassPeerMeta struct {
 	epoch   uint64
 }
 
+type rosenpassWatcherView struct {
+	emitted bool
+	active  bool
+	epoch   uint64
+}
+
+func (p *RosenpassFileProvider) peerStateLocked(id w.ID) *rosenpassPeerMeta {
+	if p.state == nil {
+		p.state = make(map[w.ID]*rosenpassPeerMeta)
+	}
+	st, ok := p.state[id]
+	if !ok {
+		st = &rosenpassPeerMeta{}
+		p.state[id] = st
+	}
+	return st
+}
+
 func (p *RosenpassFileProvider) Watch(ctx context.Context, peers []PQPSKPeer) (<-chan PQPSKUpdate, error) {
+	p.mu.Lock()
 	files := maps.Clone(p.Files)
+	p.mu.Unlock()
 	interval := p.PollInterval
 	if interval <= 0 {
 		interval = DefaultRosenpassPollInterval
@@ -77,9 +107,9 @@ func (p *RosenpassFileProvider) Watch(ctx context.Context, peers []PQPSKPeer) (<
 	out := make(chan PQPSKUpdate, bufSize)
 	go func() {
 		defer close(out)
-		state := make(map[w.ID]*rosenpassPeerMeta, len(watched))
+		views := make(map[w.ID]*rosenpassWatcherView, len(watched))
 		for _, id := range watched {
-			state[id] = &rosenpassPeerMeta{}
+			views[id] = &rosenpassWatcherView{}
 		}
 		emit := func(upd PQPSKUpdate) bool {
 			select {
@@ -92,11 +122,26 @@ func (p *RosenpassFileProvider) Watch(ctx context.Context, peers []PQPSKPeer) (<
 		pollOnce := func() bool {
 			at := clock()
 			for _, id := range watched {
-				st := state[id]
+				if ctx.Err() != nil {
+					return false
+				}
+				view := views[id]
 				path := files[id]
 				if path == "" {
-					if st.active {
-						st.active = false
+					p.mu.Lock()
+					if ctx.Err() != nil {
+						p.mu.Unlock()
+						return false
+					}
+					st := p.peerStateLocked(id)
+					wasActive := st.active
+					hadPrior := st.epoch > 0
+					st.active = false
+					p.mu.Unlock()
+					needInvalidate := view.active || wasActive || (!view.emitted && hadPrior)
+					view.emitted = true
+					view.active = false
+					if needInvalidate {
 						if !emit(PQPSKUpdate{Peer: id, Active: false, Err: w.Fail(w.UNAVAILABLE, "missing Rosenpass key_out path")}) {
 							return false
 						}
@@ -105,27 +150,60 @@ func (p *RosenpassFileProvider) Watch(ctx context.Context, peers []PQPSKPeer) (<
 				}
 				key, modTime, dev, ino, err := readRosenpassKeyFile(path, maxAge, at)
 				if err != nil {
-					if st.active {
-						st.active = false
+					p.mu.Lock()
+					if ctx.Err() != nil {
+						p.mu.Unlock()
+						return false
+					}
+					st := p.peerStateLocked(id)
+					wasActive := st.active
+					hadPrior := st.epoch > 0
+					st.active = false
+					p.mu.Unlock()
+					needInvalidate := view.active || wasActive || (!view.emitted && hadPrior)
+					view.emitted = true
+					view.active = false
+					if needInvalidate {
 						if !emit(PQPSKUpdate{Peer: id, Active: false, Err: err}) {
 							return false
 						}
 					}
 					continue
 				}
-				changed := !st.active || key != st.key || !modTime.Equal(st.modTime) || dev != st.dev || ino != st.ino
-				if changed {
-					st.epoch++
-					st.active = true
-					st.key = key
-					st.modTime = modTime
-					st.dev = dev
-					st.ino = ino
+				p.mu.Lock()
+				if ctx.Err() != nil {
+					p.mu.Unlock()
+					return false
+				}
+				st := p.peerStateLocked(id)
+				if st.active && modTime.Before(st.modTime) && at.Before(st.modTime.Add(maxAge)) {
+					// Another concurrent Watch already observed a newer key file;
+					// avoid regressing persisted state to a stale read.
+				} else {
+					changed := !st.active || key != st.key || !modTime.Equal(st.modTime) || dev != st.dev || ino != st.ino
+					if changed {
+						st.epoch++
+						st.active = true
+						st.key = key
+						st.modTime = modTime
+						st.dev = dev
+						st.ino = ino
+					}
+				}
+				emitEpoch := st.epoch
+				emitKey := st.key
+				emitExp := st.modTime.Add(maxAge)
+				p.mu.Unlock()
+
+				if !view.emitted || !view.active || view.epoch != emitEpoch {
+					view.emitted = true
+					view.active = true
+					view.epoch = emitEpoch
 					if !emit(PQPSKUpdate{
 						Peer:      id,
-						Key:       key,
-						ExpiresAt: modTime.Add(maxAge),
-						Epoch:     st.epoch,
+						Key:       emitKey,
+						ExpiresAt: emitExp,
+						Epoch:     emitEpoch,
 						Active:    true,
 					}) {
 						return false
