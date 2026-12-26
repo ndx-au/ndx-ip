@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T02:42:03Z",
+  "reconciled_at": "2026-12-26T03:28:36Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "751e4201566759f4c08fd4b1008a5a772e493bfe8482855fa00dd5fa5ebdcdb7",
   "phases": {
@@ -473,10 +473,12 @@
           ],
           "observed_state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-26T02:41:42Z",
-          "comments_count": 1,
+          "updated_at": "2026-12-26T03:28:28Z",
+          "comments_count": 3,
           "verification_evidence": [
-            "https://github.com/ndx-au/ndx-ip/issues/26#issuecomment-8082693972"
+            "https://github.com/ndx-au/ndx-ip/issues/26#issuecomment-8082693972",
+            "https://github.com/ndx-au/ndx-ip/issues/26#issuecomment-8083505973",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654"
           ],
           "blocking_evidence": []
         },
@@ -507,10 +509,12 @@
           ],
           "observed_state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-26T02:41:48Z",
-          "comments_count": 1,
+          "updated_at": "2026-12-26T03:28:31Z",
+          "comments_count": 3,
           "verification_evidence": [
-            "https://github.com/ndx-au/ndx-ip/issues/28#issuecomment-8082695803"
+            "https://github.com/ndx-au/ndx-ip/issues/28#issuecomment-8082695803",
+            "https://github.com/ndx-au/ndx-ip/issues/28#issuecomment-8083506595",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654"
           ],
           "blocking_evidence": []
         },
@@ -545,16 +549,18 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T02:41:53Z",
-          "comments_count": 1,
+          "updated_at": "2026-12-26T03:28:32Z",
+          "comments_count": 3,
           "verification_evidence": [
-            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8082697448"
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8082697448",
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8083507170",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51889867654"
           ],
           "blocking_evidence": []
         }
       ],
       "flags": [],
-      "notes": "Implementation slices P11-S01 through P11-S05 (#25-#29) completed and verified at 3ce2b904a48305ee68b05693ac3c98b014cfb70a; P11-S06 (#30) remains OPEN for independent ndx-verify-phase P11 review."
+      "notes": "Fix Pass 1 resolved both Pass 1 findings F01 (#28, P11-S04) and F02 (#26, P11-S02) at e442604b7877a59f419c9e7719c69c45c151a07f (CI Go checks run 51889867654 green). #26 and #28 re-closed as completed with isolated known-bad control evidence; #30 (P11-S06) remains open and phase-fix-P11.md retained for independent ndx-verify-phase P11 Pass 2 review."
     },
     "P12": {
       "milestone": "M6",
