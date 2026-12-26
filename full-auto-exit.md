@@ -1,8 +1,8 @@
 # Full-Auto Exit Report
 
 - **Repository:** `ndx-au/ndx-ip` (`overhaul/roadmap-m5-m7`, [PR #7](https://github.com/ndx-au/ndx-ip/pull/7))
-- **Started UTC:** 2026-12-25T21:05:00Z · **Finished UTC:** 2026-12-26T07:35:00Z
-- **Start revision:** `b0013f397da8284c67143c77aa0043b6e239cd80` · **End revision:** `75504e549da1ca839f525efe8b073ce99f158404` *(plus final exit-report commit on `overhaul/roadmap-m5-m7`)*
+- **Started UTC:** 2026-12-25T21:05:00Z · **Last Updated UTC:** 2026-12-26T09:13:00Z
+- **Start revision:** `b0013f397da8284c67143c77aa0043b6e239cd80` · **Latest verified code revision:** `3683ab90a07860334f1073f31e7b0e51bae6d7be` *(including deterministic `bbolt` corruption test fix in `directory/snapshot/stream_test.go` and external qualification of Drills 1, 2, and Drill 3 OpenBSD 8.0)*
 - **Overall outcome:** `PARTIAL_WITH_BLOCKERS`
 - **Phases:** `5` clean in this run (`P08`–`P12`, plus `8` historically implemented `P00`–`P07`) · `1` partial (`P13`, `0` local code defects, operator-owned external qualification remaining) · `0` blocked · `0` unplanned
 
@@ -24,12 +24,14 @@
 
 - **B01** (`External qualification` / `Environment/Hardware`)
   - **Scope:** `P13` (`M7`) · Slices/Issues: `P13-S04` ([`#40`](https://github.com/ndx-au/ndx-ip/issues/40)), `P13-S05` ([`#41`](https://github.com/ndx-au/ndx-ip/issues/41))
-  - **Details:** `phase-fix-P13.md` finding **`F04`** (`EXTERNAL_QUALIFICATION_REQUIRED`): Criteria 2–5 of `#40` require external infrastructure unavailable inside this single-account Linux workspace:
-    1. Multi-account separate-UID Unix host (`UID A`, `UID B`, `UID C` with `CAP_CHOWN` / root) running `ndx-netd` against a live 3-node Mode 2 Raft cluster undergoing leader failover and 2-of-3 quorum-loss control.
-    2. Distinct NATted hosts/networks with direct UDP blocked communicating through `ndx-relay`, verifying live `SIGHUP` trust reload revoking one peer without dropping unaffected tunnels and `SIGTERM` graceful `DRAIN` reconnect.
-    3. Native OpenBSD, native FreeBSD, and native macOS (`darwin/arm64`) execution of `CGO_ENABLED=0 go test -v -count=1 -run TestSocket ./broker` and `CGO_ENABLED=0 go test -count=1 ./...`.
-  - **Work completed around it (initiative):** Delivered and independently verified all locally testable `P13` slices (`P13-S01` `#37`, `P13-S02` `#38`, `P13-S03` `#39`), authored and unit/shellcheck-tested the runnable POSIX `/bin/sh` drill scripts (`tools/qualification/drill{1,2,3}_*.sh`) and operator runbook (`docs/qualification-drills.md`), and fixed all three Pass 1 local defects (`F01`, `F02`, `F03`) with Pass 2 independent confirmation (`local_code_defects: 0`).
-  - **Action required to unblock:** Execute Drills 1–3 on real external infrastructure following [docs/qualification-drills.md](docs/qualification-drills.md), post sanitized verification logs on `#40`, append `.progress/milestone/M007.004.<descriptor>.md`, close `#40`, and run `$ndx-verify-phase P13` to verify `F04`, close `#41`, and delete `phase-fix-P13.md`.
+  - **Details:** `phase-fix-P13.md` finding **`F04`** (`EXTERNAL_QUALIFICATION_REQUIRED`) — narrowed after live external lab qualification at `3683ab90a07860334f1073f31e7b0e51bae6d7be` ([`#40` evidence comment](https://github.com/ndx-au/ndx-ip/issues/40#issuecomment-8089431073)):
+    - **Completed & verified PASS:**
+      1. **Drill 1:** 5-host Linux `x86_64` lab with separate OS accounts (`UID A`, `UID B`, `UID C` rejected `EACCES`), live 3-node Mode 2 Raft leader failover (`voter 1` -> `voter 2`), and 2-of-3 quorum-loss control (`HTTP 409`).
+      2. **Drill 2:** 4-host Linux `x86_64` lab with direct UDP disabled through `ndx-relay`, Mode 2 `/v3/mappings` dynamic handles, live `SIGHUP` revocation (`active_sessions 3 -> 2`, `DENIED: relay` on reconnect, unaffected peer `HTTP 200`), and `SIGTERM` `DRAIN` + automatic reconnect (`HTTP 200`).
+      3. **Drill 3 (OpenBSD 8.0 `amd64`, `go1.27.1`):** `TestSocket/peer-credentials` and all 23 test packages (`CGO_ENABLED=0 go test -count=1 ./...`) passed (`0` failures, `0` skips).
+    - **Remaining open:** Native **FreeBSD** and native **macOS (`darwin/arm64`)** execution of `sh tools/qualification/drill3_native_bsd_macos.sh`.
+  - **Work completed around it (initiative):** Delivered and independently verified all locally testable `P13` slices (`P13-S01` `#37`, `P13-S02` `#38`, `P13-S03` `#39`), fixed all three Pass 1 local defects (`F01`, `F02`, `F03`), resolved the intermittent `bbolt` midpoint-XOR flake in `directory/snapshot/stream_test.go` (`3683ab9`), and completed external lab qualification for Drills 1, 2, and Drill 3 OpenBSD 8.0.
+  - **Action required to unblock:** Execute `sh tools/qualification/drill3_native_bsd_macos.sh` on native FreeBSD and native macOS (`darwin/arm64`) hosts, post sanitized evidence on `#40`, append `.progress/milestone/M007.005.<descriptor>.md`, close `#40`, and run `$ndx-verify-phase P13` to verify `F04`, close `#41`, and delete `phase-fix-P13.md`.
 
 - **B02** (`Permissions/Credentials` — Repository Governance)
   - **Scope:** Repository publication & release tagging · [PR #7](https://github.com/ndx-au/ndx-ip/pull/7)
@@ -44,6 +46,6 @@
 ## Recommended resume order
 
 1. **Review & merge [PR #7](https://github.com/ndx-au/ndx-ip/pull/7)** into `main` (all local engineering across `P08`–`P13` is verified clean with green CI and zero local defects).
-2. **Run external qualification Drills 1–3** (`B01` / `F04`) using `tools/qualification/drill{1,2,3}_*.sh` per [docs/qualification-drills.md](docs/qualification-drills.md) on separate-UID, multi-host NAT, and native OpenBSD/FreeBSD/macOS hosts, and post sanitized evidence on [`#40`](https://github.com/ndx-au/ndx-ip/issues/40).
+2. **Run remaining Drill 3 native FreeBSD and macOS (`darwin/arm64`) qualification** (`B01` / `F04`) using `sh tools/qualification/drill3_native_bsd_macos.sh` per [docs/qualification-drills.md](docs/qualification-drills.md) and post sanitized evidence on [`#40`](https://github.com/ndx-au/ndx-ip/issues/40) (Drills 1, 2, and Drill 3 OpenBSD 8.0 already verified PASS at `3683ab9`).
 3. **Run `$ndx-verify-phase P13`** with an independent reviewer to verify `F04`, close `#40` and `#41`, delete `phase-fix-P13.md`, and mark `P13` / Milestone `M7` complete in `ROADMAP.state.json`.
 4. **Run `$ndx-dev-qa`** for whole-project post-run QA, then tag `v0.1.0` to trigger reproducible static release publication via `.github/workflows/release.yml`.
