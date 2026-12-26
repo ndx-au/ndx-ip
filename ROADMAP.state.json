@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T01:22:06Z",
+  "reconciled_at": "2026-12-26T01:43:18Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "0655b97287ec589ff8dd7934caf76690b2025d6766201b6d2dc9fd3e84a3cedb",
   "phases": {
@@ -116,9 +116,9 @@
     "P08": {
       "milestone": "M4",
       "title": "Strict PQ WireGuard transport (PQ_STRICT) qualification",
-      "status": "in_progress",
-      "complete": false,
-      "earliest_eligible_slice": "P08-S05",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
       "required_slices": [
         {
           "id": "P08-S01",
@@ -196,18 +196,21 @@
             "P08-S03",
             "P08-S04"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T01:21:25Z",
-          "comments_count": 1,
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T01:43:16Z",
+          "comments_count": 2,
           "verification_evidence": [
-            "https://github.com/ndx-au/ndx-ip/issues/24#issuecomment-8081177936"
+            "https://github.com/ndx-au/ndx-ip/issues/24#issuecomment-8081177936",
+            "https://github.com/ndx-au/ndx-ip/issues/24#issuecomment-8081608318",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51876911922",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51876917417"
           ],
           "blocking_evidence": []
         }
       ],
       "flags": [],
-      "notes": "Composed after M5 (P09-P10) completion; direct cunicu.li/go-rosenpass@v0.5.42 import rejected due to non-transitive circl fork replace directive, unaudited/pre-FIPS crypto, and eBPF/gopacket bloat; planned behind internal PQPSKProvider + pure-Go RosenpassFileProvider."
+      "notes": "Independently verified PHASE_CLEAN in Pass 1 at 579351f (implementation 5b65b00); Milestone M4 (P07-P08) complete. Direct cunicu.li/go-rosenpass@v0.5.42 import rejected per ADR 0003; delivered pure-Go PQPSKProvider + RosenpassFileProvider with fail-closed PQ_STRICT enforcement."
     },
     "P09": {
       "milestone": "M5",
