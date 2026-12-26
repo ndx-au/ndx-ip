@@ -32,3 +32,9 @@ packages can verify online views without importing directory packages.
 DNS uses a per-viewer immutable index. It serves positive records with TTL zero
 during an explicit stale interval. The authorization table keeps the original
 deadline. A known viewer withdrawal clears the daemon's DNS index.
+
+> **P11 update:** See [ADR 0004](0004-compacted-checkpoints-and-dynamic-directory.md)
+> for `v3.0-draft` compacted authority checkpoints (`O(1)` cold sync past
+> 5,000+ generations), dynamic viewer/mapping/admin operations in `ndx-ipd`, and
+> controlled Mode 2 `etcd/raft` voter replacement (`ConfChange` and
+> archive-seeded catch-up).
