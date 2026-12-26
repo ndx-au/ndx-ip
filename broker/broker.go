@@ -319,6 +319,8 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	var zero Response
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	stopLife := context.AfterFunc(lifetime, cancel)
+	defer stopLife()
 	// A fresh transport prevents HTTP/2 reuse across capability boundaries.
 	tr := &http.Transport{ForceAttemptHTTP2: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
 		DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
@@ -345,6 +347,9 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
+		if lifetime.Err() != nil {
+			return zero, denied
+		}
 		if _, ok := errors.AsType[*w.Error](err); ok {
 			return zero, err
 		}

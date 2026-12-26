@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	w "github.com/ndx-au/ndx-ip/core/wire"
@@ -51,6 +52,8 @@ type pqPeerState struct {
 
 type Engine struct {
 	mu               sync.Mutex
+	ioMu             sync.RWMutex
+	closing          atomic.Bool
 	pin              enrollment.Pin
 	persist          func(enrollment.Pin) error
 	local            admission.Peer
@@ -63,12 +66,14 @@ type Engine struct {
 	lifetime         context.Context
 	invalidate       context.CancelFunc
 	sessions         map[*tracked]w.ID
+	listeners        map[*listener]struct{}
 	timer            *time.Timer
 	closed           bool
 	handshakeTimeout time.Duration
 	pqStrict         bool
 	pqProvider       PQPSKProvider
 	pqActive         bool
+	pqGen            uint64
 	pqPeers          map[w.ID]*pqPeerState
 	pqCancel         context.CancelFunc
 	pqWG             sync.WaitGroup
@@ -134,7 +139,8 @@ func openTable(c Config, t *admission.Table) (*Engine, error) {
 	}
 	e := &Engine{
 		pin: c.Pin, persist: c.Persist, local: local, endpoints: maps.Clone(c.Endpoints),
-		cert: cert, stack: stack, gate: &filter{Device: tun}, sessions: map[*tracked]w.ID{},
+		cert: cert, stack: stack, gate: &filter{Device: tun},
+		sessions: map[*tracked]w.ID{}, listeners: map[*listener]struct{}{},
 		pqStrict: c.PQStrict, pqProvider: c.PQPSK,
 	}
 	e.dev = device.NewDevice(e.gate, c.Bind, device.NewLogger(device.LogLevelSilent, ""))
@@ -171,6 +177,7 @@ func (e *Engine) effectivePQStrict(t *admission.Table) bool {
 // Caller holds mu. Deny packets before tearing down sessions and routes.
 func (e *Engine) block() {
 	e.gate.configure(nil, false)
+	e.pqGen++
 	if e.pqCancel != nil {
 		e.pqCancel()
 		e.pqCancel = nil
@@ -190,11 +197,252 @@ func (e *Engine) block() {
 		e.timer.Stop()
 	}
 	for c := range e.sessions {
-		c.Conn.Close()
 		delete(e.sessions, c)
+		c.closeUnderlying()
 	}
 	e.dev.RemoveAllPeers()
 	e.table = nil
+}
+
+func validateEndpoints(endpoints map[w.ID]netip.AddrPort) error {
+	for _, ep := range endpoints {
+		if !ep.IsValid() || ep.Port() == 0 || ep.Addr().Zone() != "" {
+			return w.Fail(w.POLICY, "endpoint")
+		}
+	}
+	return nil
+}
+
+// SetEndpoints validates all peer endpoints and applies targeted WireGuard
+// endpoint updates for currently installed peers without removing peers or
+// interrupting active streams. Under PQ_STRICT, unready peers are not
+// installed in wireguard-go until valid PQ-PSKs arrive.
+func (e *Engine) SetEndpoints(endpoints map[w.ID]netip.AddrPort) error {
+	if err := validateEndpoints(endpoints); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return net.ErrClosed
+	}
+	oldEndpoints := e.endpoints
+	next := make(map[w.ID]netip.AddrPort, len(endpoints))
+	maps.Copy(next, endpoints)
+	e.endpoints = next
+	if e.table == nil {
+		return nil
+	}
+	for _, p := range e.table.Peers() {
+		ep, ok := next[p.Device]
+		if !ok {
+			continue
+		}
+		if prev, had := oldEndpoints[p.Device]; had && prev == ep {
+			continue
+		}
+		if e.pqActive {
+			ps := e.pqPeers[p.Device]
+			if ps == nil || !ps.installed {
+				continue
+			}
+		}
+		if err := e.dev.IpcSet(fmt.Sprintf("public_key=%x\nendpoint=%s\n", p.Key, ep.String())); err != nil {
+			e.endpoints = oldEndpoints
+			return err
+		}
+	}
+	return nil
+}
+
+func sameWGPeer(a, b admission.Peer) bool {
+	return a.Device == b.Device &&
+		a.Incarnation == b.Incarnation &&
+		a.SPKI == b.SPKI &&
+		a.Address == b.Address &&
+		a.Key == b.Key &&
+		a.AllowedIP == b.AllowedIP
+}
+
+func sameSessionAuthority(old, cur service.VerifiedService) bool {
+	return old.Ref == cur.Ref &&
+		old.Peer == cur.Peer &&
+		old.Network == cur.Network &&
+		old.Capability == cur.Capability &&
+		old.Grant == cur.Grant
+}
+
+// Caller holds mu. Applies a new generation table by diffing WireGuard peers,
+// PQ-PSK state, tracked sessions, and packet-filter flows so unaffected peers
+// and established streams survive uninterrupted while revoked/altered peers or
+// capabilities and in-flight handshakes are terminated immediately.
+func (e *Engine) diffActivate(t *admission.Table, strict bool) error {
+	if t.Local() != e.local {
+		e.block()
+		return w.Fail(w.TRUST, "local binding changed")
+	}
+	at := now()
+	if err := t.Current(at); err != nil {
+		e.block()
+		return err
+	}
+	if strict && e.pqProvider == nil {
+		e.block()
+		return w.Fail(w.POLICY, "PQ_STRICT requires PQPSKProvider")
+	}
+	newPeerSlice := t.Peers()
+	for _, p := range newPeerSlice {
+		if ep, ok := e.endpoints[p.Device]; ok {
+			if !ep.IsValid() || ep.Port() == 0 || ep.Addr().Zone() != "" {
+				e.block()
+				return w.Fail(w.POLICY, "endpoint")
+			}
+		}
+	}
+
+	oldPeerSlice := e.table.Peers()
+	oldPeers := make(map[w.ID]admission.Peer, len(oldPeerSlice))
+	for _, p := range oldPeerSlice {
+		oldPeers[p.Device] = p
+	}
+	newPeers := make(map[w.ID]admission.Peer, len(newPeerSlice))
+	for _, p := range newPeerSlice {
+		newPeers[p.Device] = p
+	}
+
+	removedOrChanged := make(map[w.ID]bool)
+	removedAddrs := make(map[netip.Addr]bool)
+	wgSetChanged := len(oldPeers) != len(newPeers)
+
+	// 1. Remove departed or identity/key/address-changed peers from WireGuard.
+	for id, oldP := range oldPeers {
+		newP, ok := newPeers[id]
+		if !ok || !sameWGPeer(oldP, newP) {
+			removedOrChanged[id] = true
+			removedAddrs[oldP.Address] = true
+			wgSetChanged = true
+			if strict {
+				if ps := e.pqPeers[id]; ps != nil {
+					if ps.timer != nil {
+						ps.timer.Stop()
+						ps.timer = nil
+					}
+					if ps.installed {
+						ps.installed = false
+						_ = e.dev.IpcSet(fmt.Sprintf("public_key=%x\nremove=true\n", oldP.Key))
+					}
+				}
+			} else {
+				_ = e.dev.IpcSet(fmt.Sprintf("public_key=%x\nremove=true\n", oldP.Key))
+			}
+		}
+	}
+
+	// 2. Add newly admitted or changed peers (standard mode) or build diffed PQ-PSK map.
+	var keepPQExpires map[w.ID]time.Time
+	if !strict {
+		for id, newP := range newPeers {
+			oldP, ok := oldPeers[id]
+			if ok && sameWGPeer(oldP, newP) {
+				continue
+			}
+			wgSetChanged = true
+			cfg := fmt.Sprintf("public_key=%x\nallowed_ip=%s\n", newP.Key, newP.AllowedIP)
+			if ep, ok := e.endpoints[newP.Device]; ok {
+				cfg += "endpoint=" + ep.String() + "\n"
+			}
+			if err := e.dev.IpcSet(cfg); err != nil {
+				e.block()
+				return err
+			}
+		}
+	} else {
+		atTime := e.clockNow()
+		newPQPeers := make(map[w.ID]*pqPeerState, len(newPeers))
+		keepPQExpires = make(map[w.ID]time.Time, len(newPeers))
+		watchList := make([]PQPSKPeer, 0, len(newPeers))
+		for id, newP := range newPeers {
+			watchList = append(watchList, PQPSKPeer{Device: newP.Device, WGKey: newP.Key})
+			oldP, ok := oldPeers[id]
+			if ok && sameWGPeer(oldP, newP) {
+				if ps := e.pqPeers[id]; ps != nil {
+					ps.peer = newP
+					if ps.installed && !ps.expiresAt.IsZero() && atTime.Before(ps.expiresAt) {
+						newPQPeers[id] = ps
+						keepPQExpires[id] = ps.expiresAt
+						continue
+					}
+					if ps.timer != nil {
+						ps.timer.Stop()
+						ps.timer = nil
+					}
+					if ps.installed {
+						ps.installed = false
+						_ = e.dev.IpcSet(fmt.Sprintf("public_key=%x\nremove=true\n", oldP.Key))
+					}
+				}
+				newPQPeers[id] = &pqPeerState{peer: newP}
+				continue
+			}
+			wgSetChanged = true
+			newPQPeers[id] = &pqPeerState{peer: newP}
+		}
+		if wgSetChanged || e.pqCancel == nil {
+			pqCtx, pqCancel := context.WithCancel(context.Background())
+			ch, err := e.pqProvider.Watch(pqCtx, watchList)
+			if err != nil || ch == nil {
+				pqCancel()
+				e.block()
+				if err != nil {
+					return w.Fail(w.UNAVAILABLE, "PQ-PSK provider: "+err.Error())
+				}
+				return w.Fail(w.UNAVAILABLE, "PQ-PSK provider returned nil channel")
+			}
+			e.pqGen++
+			gen := e.pqGen
+			if e.pqCancel != nil {
+				e.pqCancel()
+			}
+			e.pqCancel = pqCancel
+			e.pqPeers = newPQPeers
+			e.pqWG.Add(1)
+			go e.watchPQ(pqCtx, gen, ch)
+		} else {
+			e.pqPeers = newPQPeers
+		}
+	}
+
+	// 3. Cancel previous generation lifetime and mint a fresh lifetime so
+	// SnapshotWithLifetime callers and in-flight handshakes see the generation bump.
+	if e.invalidate != nil {
+		e.invalidate()
+	}
+	e.lifetime, e.invalidate = context.WithCancel(context.Background())
+	e.table = t
+
+	// 4. Diff packet-filter flows immediately before/alongside session pruning.
+	e.gate.diff(t, strict, removedAddrs, keepPQExpires)
+
+	// 5. Diff tracked sessions: keep established sessions whose peer identity,
+	// capability, grant, and PQ-PSK state remain authorized; terminate all
+	// in-flight handshakes and any revoked/altered sessions immediately.
+	for c := range e.sessions {
+		if !c.established || removedOrChanged[c.verified.Peer.Device] || !e.pqPeerReadyLocked(c.verified.Peer.Device) {
+			delete(e.sessions, c)
+			c.closeUnderlying()
+			continue
+		}
+		cur, err := t.Authorize(c.source, c.verified.Ref, at)
+		if err != nil || !sameSessionAuthority(c.verified, cur) {
+			delete(e.sessions, c)
+			c.closeUnderlying()
+			continue
+		}
+		c.verified = cur
+	}
+
+	e.expire(t)
+	return nil
 }
 
 func (e *Engine) activate(t *admission.Table) error {
@@ -240,7 +488,7 @@ func (e *Engine) activate(t *admission.Table) error {
 	// PQ_STRICT: withhold all WireGuard peer installation until a valid, non-zero,
 	// unexpired PQ-PSK arrives for each peer.
 	life, cancelLife := context.WithCancel(context.Background())
-	pqCtx, pqCancel := context.WithCancel(life)
+	pqCtx, pqCancel := context.WithCancel(context.Background())
 	pqPeers := make(map[w.ID]*pqPeerState, len(peers))
 	watchList := make([]PQPSKPeer, 0, len(peers))
 	for _, p := range peers {
@@ -257,6 +505,8 @@ func (e *Engine) activate(t *admission.Table) error {
 		}
 		return w.Fail(w.UNAVAILABLE, "PQ-PSK provider returned nil channel")
 	}
+	e.pqGen++
+	gen := e.pqGen
 	e.lifetime, e.invalidate = life, cancelLife
 	e.table = t
 	e.pqActive = true
@@ -265,11 +515,11 @@ func (e *Engine) activate(t *admission.Table) error {
 	e.gate.configure(t, true)
 	e.expire(t)
 	e.pqWG.Add(1)
-	go e.watchPQ(pqCtx, life, ch)
+	go e.watchPQ(pqCtx, gen, ch)
 	return nil
 }
 
-func (e *Engine) watchPQ(ctx context.Context, lifetime context.Context, ch <-chan PQPSKUpdate) {
+func (e *Engine) watchPQ(ctx context.Context, gen uint64, ch <-chan PQPSKUpdate) {
 	defer e.pqWG.Done()
 	for {
 		select {
@@ -277,18 +527,18 @@ func (e *Engine) watchPQ(ctx context.Context, lifetime context.Context, ch <-cha
 			return
 		case upd, ok := <-ch:
 			if !ok {
-				e.invalidateAllPQPeers(ctx, lifetime)
+				e.invalidateAllPQPeers(ctx, gen)
 				return
 			}
-			e.applyPQUpdate(ctx, lifetime, upd)
+			e.applyPQUpdate(ctx, gen, upd)
 		}
 	}
 }
 
-func (e *Engine) invalidateAllPQPeers(ctx context.Context, lifetime context.Context) {
+func (e *Engine) invalidateAllPQPeers(ctx context.Context, gen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || ctx.Err() != nil || e.lifetime != lifetime || !e.pqActive {
+	if e.closed || ctx.Err() != nil || e.pqGen != gen || !e.pqActive {
 		return
 	}
 	e.invalidateAllPQPeersLocked()
@@ -304,8 +554,8 @@ func (e *Engine) revokePQPeerLocked(peerID w.ID) {
 	e.gate.clearPeerPSK(peerID)
 	for c, dev := range e.sessions {
 		if dev == peerID {
-			c.Conn.Close()
 			delete(e.sessions, c)
+			c.closeUnderlying()
 		}
 	}
 	ps := e.pqPeers[peerID]
@@ -323,10 +573,10 @@ func (e *Engine) revokePQPeerLocked(peerID w.ID) {
 	}
 }
 
-func (e *Engine) applyPQUpdate(ctx context.Context, lifetime context.Context, upd PQPSKUpdate) {
+func (e *Engine) applyPQUpdate(ctx context.Context, gen uint64, upd PQPSKUpdate) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || ctx.Err() != nil || e.lifetime != lifetime || !e.pqActive || e.table == nil {
+	if e.closed || ctx.Err() != nil || e.pqGen != gen || !e.pqActive || e.table == nil {
 		return
 	}
 	if upd.Peer == (w.ID{}) {
@@ -368,15 +618,15 @@ func (e *Engine) applyPQUpdate(ctx context.Context, lifetime context.Context, up
 	ttl := upd.ExpiresAt.Sub(at)
 	peerID := upd.Peer
 	expectedExp := upd.ExpiresAt
-	expectedLife := lifetime
+	expectedPS := ps
 	ps.timer = time.AfterFunc(ttl, func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		if e.closed || e.lifetime != expectedLife || !e.pqActive {
+		if e.closed || !e.pqActive {
 			return
 		}
 		cur, ok := e.pqPeers[peerID]
-		if !ok || !cur.expiresAt.Equal(expectedExp) {
+		if !ok || cur != expectedPS || !cur.expiresAt.Equal(expectedExp) {
 			return
 		}
 		if !e.clockNow().Before(cur.expiresAt) {
@@ -420,8 +670,9 @@ func (e *Engine) expire(t *admission.Table) {
 	})
 }
 
-// ApplyBundle invalidates every old-generation stream before activating
-// replacement routes. Revocations arrive in the linked signed checkpoint.
+// ApplyBundle diffs peers, flows, and established sessions on generation bumps
+// while immediately terminating revoked/altered peers, capabilities, and
+// in-flight handshakes. Local revocation or equivocation triggers full block().
 func (e *Engine) ApplyBundle(raw []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -436,15 +687,36 @@ func (e *Engine) ApplyBundle(raw []byte) error {
 	if !pin.Quarantined && pin.Last == e.pin.Last && (err != nil || e.table != nil) {
 		return err
 	}
-	e.block()
+	if err != nil {
+		e.block()
+		e.pin = pin
+		if e.persist != nil {
+			if saveErr := e.persist(pin); saveErr != nil {
+				return saveErr
+			}
+		}
+		return err
+	}
+	strict := e.effectivePQStrict(t)
+	canDiff := !pin.Quarantined && e.table != nil && e.table.Current(now()) == nil &&
+		e.lifetime != nil && e.lifetime.Err() == nil && t.Local() == e.local && e.pqActive == strict
+	if !canDiff {
+		e.block()
+	}
 	e.pin = pin
 	if e.persist != nil {
 		if saveErr := e.persist(pin); saveErr != nil {
+			e.block()
 			return saveErr
 		}
 	}
-	if err != nil {
-		return err
+	if canDiff {
+		at := now()
+		if e.table == nil || e.table.Current(at) != nil || t.Current(at) != nil || e.lifetime == nil || e.lifetime.Err() != nil {
+			e.block()
+			return e.activate(t)
+		}
+		return e.diffActivate(t, strict)
 	}
 	return e.activate(t)
 }
@@ -464,13 +736,29 @@ func (e *Engine) SnapshotWithLifetime() (*admission.Table, context.Context) {
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	alreadyClosed := e.closed
+	var listeners []*listener
 	if !alreadyClosed {
 		e.closed = true
+		for l := range e.listeners {
+			listeners = append(listeners, l)
+		}
+		e.gate.halt()
 		e.block()
 	}
 	e.mu.Unlock()
 	if !alreadyClosed {
+		// Close all overlay listeners first while netstack/dev are still running
+		// so accept workers and raw TCP endpoints drain before netTun.Close().
+		for _, l := range listeners {
+			_ = l.Close()
+		}
 		e.pqWG.Wait()
+		// Wait for any in-flight tracked Write/Close or Dial calls to exit
+		// before netTun.Close() closes its incomingPacket channel.
+		e.ioMu.Lock()
+		e.closing.Store(true)
+		e.ioMu.Unlock()
+		e.gate.waitDrain()
 		e.dev.Close()
 	}
 	return nil
@@ -499,14 +787,40 @@ func (e *Engine) Verify(ref service.ServiceRef) (service.VerifiedService, error)
 
 type tracked struct {
 	net.Conn
-	engine *Engine
+	engine      *Engine
+	source      w.ID
+	verified    service.VerifiedService
+	established bool
+	closed      atomic.Bool
+}
+
+func (c *tracked) Write(p []byte) (int, error) {
+	c.engine.ioMu.RLock()
+	defer c.engine.ioMu.RUnlock()
+	if c.engine.closing.Load() || c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *tracked) closeUnderlying() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	_ = c.Conn.SetDeadline(time.Now())
+	c.engine.ioMu.RLock()
+	defer c.engine.ioMu.RUnlock()
+	if c.engine.closing.Load() {
+		return nil
+	}
+	return c.Conn.Close()
 }
 
 func (c *tracked) Close() error {
 	c.engine.mu.Lock()
 	delete(c.engine.sessions, c)
 	c.engine.mu.Unlock()
-	return c.Conn.Close()
+	return c.closeUnderlying()
 }
 
 func (e *Engine) secure(ctx context.Context, raw net.Conn, lifetime context.Context, v *service.VerifiedService, server bool, alpn string) (net.Conn, error) {
@@ -516,12 +830,20 @@ func (e *Engine) secure(ctx context.Context, raw net.Conn, lifetime context.Cont
 
 func (e *Engine) secureTracked(ctx context.Context, raw net.Conn, lifetime context.Context, v *service.VerifiedService, server bool, alpn string) (net.Conn, *tracked, error) {
 	e.mu.Lock()
-	if lifetime.Err() != nil || e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil || !e.pqPeerReadyLocked(v.Peer.Device) {
+	if e.closed || lifetime.Err() != nil || e.table == nil || e.pin.Generation != v.Generation || e.table.Current(now()) != nil || !e.pqPeerReadyLocked(v.Peer.Device) {
 		e.mu.Unlock()
-		raw.Close()
+		e.ioMu.RLock()
+		if !e.closing.Load() {
+			raw.Close()
+		}
+		e.ioMu.RUnlock()
 		return nil, nil, unavailable
 	}
-	c := &tracked{raw, e}
+	source := e.local.Device
+	if server {
+		source = v.Peer.Device
+	}
+	c := &tracked{Conn: raw, engine: e, source: source, verified: *v}
 	e.sessions[c] = v.Peer.Device
 	timeout := e.handshakeTimeout
 	e.mu.Unlock()
@@ -546,17 +868,17 @@ func (e *Engine) secureTracked(ctx context.Context, raw net.Conn, lifetime conte
 	}
 	e.mu.Lock()
 	_, active := e.sessions[c]
-	if active && e.pqPeerReadyLocked(v.Peer.Device) {
-		source := e.local.Device
-		if server {
-			source = v.Peer.Device
-		}
+	if active && !e.closed && lifetime.Err() == nil && e.table != nil && e.pqPeerReadyLocked(v.Peer.Device) {
 		var current service.VerifiedService
 		current, err = e.table.Authorize(source, v.Ref, now())
 		if err == nil && !current.SameAuthority(*v) {
 			err = unavailable
 		}
-		*v = current
+		if err == nil {
+			c.verified = current
+			c.established = true
+			*v = current
+		}
 	} else {
 		err = unavailable
 	}
@@ -609,7 +931,17 @@ func (e *Engine) dial(ctx context.Context, ref service.ServiceRef, alpn string) 
 	if !e.pqPeerReady(v.Peer.Device) {
 		return nil, service.VerifiedService{}, w.Fail(w.UNAVAILABLE, "PQ-PSK not active for peer")
 	}
-	raw, err := e.stack.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(v.Peer.Address, uint16(ref.Port)))
+	e.ioMu.RLock()
+	if e.closing.Load() {
+		e.ioMu.RUnlock()
+		return nil, service.VerifiedService{}, net.ErrClosed
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	stopLife := context.AfterFunc(lifetime, dialCancel)
+	raw, err := e.stack.DialContextTCPAddrPort(dialCtx, netip.AddrPortFrom(v.Peer.Address, uint16(ref.Port)))
+	stopLife()
+	dialCancel()
+	e.ioMu.RUnlock()
 	if err != nil {
 		return nil, service.VerifiedService{}, err
 	}
@@ -691,11 +1023,26 @@ func (e *Engine) listen(ref service.ServiceRef, alpn string) (service.Listener, 
 	}
 	for _, p := range t.Peers() {
 		if _, err := t.Incoming(p.Address, ref, now()); err == nil {
-			l, err := e.stack.ListenTCPAddrPort(netip.AddrPortFrom(e.local.Address, uint16(ref.Port)))
+			e.ioMu.RLock()
+			if e.closing.Load() {
+				e.ioMu.RUnlock()
+				return nil, net.ErrClosed
+			}
+			raw, err := e.stack.ListenTCPAddrPort(netip.AddrPortFrom(e.local.Address, uint16(ref.Port)))
+			e.ioMu.RUnlock()
 			if err != nil {
 				return nil, err
 			}
-			return newListener(l, e, ref, alpn, defaultAcceptWorkers, defaultAcceptQueue), nil
+			l := newListener(raw, e, ref, alpn, defaultAcceptWorkers, defaultAcceptQueue)
+			e.mu.Lock()
+			if e.closed {
+				e.mu.Unlock()
+				_ = l.Close()
+				return nil, net.ErrClosed
+			}
+			e.listeners[l] = struct{}{}
+			e.mu.Unlock()
+			return l, nil
 		}
 	}
 	return nil, w.Fail(w.DENIED, "listener")
@@ -779,6 +1126,9 @@ func (l *listener) acceptErr() error {
 
 func (l *listener) Close() error {
 	l.closeOnce.Do(func() {
+		l.engine.mu.Lock()
+		delete(l.engine.listeners, l)
+		l.engine.mu.Unlock()
 		l.cancel()
 		l.closeErr = l.Listener.Close()
 	})
@@ -838,10 +1188,13 @@ func (e *Engine) ApplyView(raw [][]byte) error {
 		return nil
 	}
 	// Same-generation renewals have identical signed object sets and
-	// freshly checked routes. Preserve established flows and PQ-PSK state only in this case.
+	// freshly checked routes. Preserve established flows, lifetime, and PQ-PSK state.
 	strict := e.effectivePQStrict(t)
-	renew := e.table != nil && e.table.Current(now()) == nil && e.pin.Generation == pin.Generation && e.pqActive == strict
-	if !renew {
+	renew := e.table != nil && e.table.Current(now()) == nil && e.lifetime != nil && e.lifetime.Err() == nil &&
+		e.pin.Generation == pin.Generation && e.pqActive == strict && t.Local() == e.local
+	canDiff := !renew && !pin.Quarantined && e.table != nil && e.table.Current(now()) == nil &&
+		e.lifetime != nil && e.lifetime.Err() == nil && t.Local() == e.local && e.pqActive == strict
+	if !renew && !canDiff {
 		e.block()
 	}
 	e.pin = pin
@@ -871,6 +1224,14 @@ func (e *Engine) ApplyView(raw [][]byte) error {
 		e.gate.mu.Unlock()
 		e.expire(t)
 		return nil
+	}
+	if canDiff {
+		at := now()
+		if e.table == nil || e.table.Current(at) != nil || t.Current(at) != nil || e.lifetime == nil || e.lifetime.Err() != nil {
+			e.block()
+			return e.activate(t)
+		}
+		return e.diffActivate(t, strict)
 	}
 	return e.activate(t)
 }
