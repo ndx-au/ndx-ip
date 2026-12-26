@@ -22,10 +22,25 @@ type PeerPath struct {
 	Direct  string
 }
 type path struct {
-	cfg             PeerPath
-	direct          conn.Endpoint
-	progress, probe time.Time
+	cfg                     PeerPath
+	direct                  conn.Endpoint
+	progress, probe, failed time.Time
+	probeDefer              time.Time
+	directRx, relayYield    time.Time
+	wake                    chan struct{}
 }
+
+const (
+	directProbeAckDefer    = 200 * time.Millisecond
+	directProbeRelayYield  = 10 * time.Millisecond
+	directProbeYieldWindow = 500 * time.Millisecond
+	directSmallTransport   = 112
+)
+
+func isSmallTransport(buf []byte) bool {
+	return len(buf) >= 4 && len(buf) <= directSmallTransport && binary.LittleEndian.Uint32(buf) == 4
+}
+
 type HybridBind struct {
 	mu     sync.Mutex
 	Client *Client
@@ -87,6 +102,11 @@ func (b *HybridBind) ConfirmDirect(peer netip.AddrPort) {
 	defer b.mu.Unlock()
 	if p := b.peers[peer]; p != nil {
 		p.progress = time.Now()
+		p.probeDefer = time.Time{}
+		if p.wake != nil {
+			close(p.wake)
+			p.wake = nil
+		}
 	}
 }
 func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -107,16 +127,21 @@ func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	for i, receive := range fns {
 		fns[i] = func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 			n, err := receive(bufs, sizes, eps)
+			if n <= 0 {
+				return n, err
+			}
+			now := time.Now()
 			b.mu.Lock()
-			defer b.mu.Unlock()
 			for j := 0; j < n; j++ {
 				matched := false
 				for a, p := range b.peers {
 					if p.direct != nil && eps[j] != nil && eps[j].DstToString() == p.direct.DstToString() {
-						eps[j] = &endpoint{AddrPort: a, observed: time.Now()}
+						eps[j] = &endpoint{AddrPort: a, observed: now}
+						p.directRx = now
 						matched = true
 						break
 					}
@@ -125,10 +150,10 @@ func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 					sizes[j] = 0
 				}
 			}
+			b.mu.Unlock()
 			return n, err
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	b.cancel = cancel
 	b.done = make(chan struct{})
 	done := b.done
@@ -140,18 +165,43 @@ func (b *HybridBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		if e != nil {
 			return 0, net.ErrClosed
 		}
+		var yieldFor time.Duration
+		var wake chan struct{}
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		for a, peer := range b.peers {
 			if peer.cfg.Handle == h {
 				if len(p) > len(bufs[0]) {
+					b.mu.Unlock()
 					return 0, denied
 				}
 				sizes[0] = copy(bufs[0], p)
 				eps[0] = &endpoint{AddrPort: a}
+				now := time.Now()
+				if peer.direct != nil && now.Sub(peer.progress) >= 5*time.Second && !peer.directRx.IsZero() {
+					age := now.Sub(peer.directRx)
+					if age < directProbeRelayYield && (peer.relayYield.IsZero() || now.Sub(peer.relayYield) >= directProbeYieldWindow) {
+						peer.relayYield = now
+						yieldFor = directProbeRelayYield - age
+						if peer.wake == nil {
+							peer.wake = make(chan struct{})
+						}
+						wake = peer.wake
+					}
+				}
+				b.mu.Unlock()
+				if yieldFor > 0 {
+					timer := time.NewTimer(yieldFor)
+					select {
+					case <-ctx.Done():
+					case <-wake:
+					case <-timer.C:
+					}
+					timer.Stop()
+				}
 				return 1, nil
 			}
 		}
+		b.mu.Unlock()
 		return 0, nil
 	}
 	// A watcher makes all pending reads terminate when Close cancels the bind.
@@ -214,10 +264,11 @@ func (b *HybridBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		b.mu.Unlock()
 		return net.ErrClosed
 	}
+	now := time.Now()
 	// WireGuard uses a received endpoint for a handshake response or
 	// encrypted transport send only after authenticating and adopting it.
 	// Cookie responses (type 3) do not establish authenticated progress.
-	if !e.observed.IsZero() {
+	if !e.observed.IsZero() && e.observed.After(p.failed) {
 		for _, buf := range bufs {
 			if len(buf) >= 4 {
 				typ := binary.LittleEndian.Uint32(buf)
@@ -228,10 +279,32 @@ func (b *HybridBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 	}
 	h, d := p.cfg.Handle, p.direct
-	direct := d != nil && time.Since(p.progress) < 5*time.Second
-	probe := d != nil && !direct && time.Since(p.probe) >= 30*time.Second
-	if probe {
-		p.probe = time.Now()
+	direct := d != nil && now.Sub(p.progress) < 5*time.Second
+	if direct {
+		p.probeDefer = time.Time{}
+		if p.wake != nil {
+			close(p.wake)
+			p.wake = nil
+		}
+	}
+	probe := false
+	if d != nil && !direct && len(bufs) > 0 && now.Sub(p.probe) >= 30*time.Second {
+		// Prefer a payload-bearing datagram over a bare TCP ACK / keepalive
+		// for a short window so recovery probes elicit a peer reply instead of
+		// being immediately overwritten by the following request on relay.
+		if isSmallTransport(bufs[0]) {
+			if p.probeDefer.IsZero() {
+				p.probeDefer = now
+			} else if now.Sub(p.probeDefer) >= directProbeAckDefer {
+				probe = true
+			}
+		} else {
+			probe = true
+		}
+		if probe {
+			p.probe = now
+			p.probeDefer = time.Time{}
+		}
 	}
 	b.mu.Unlock()
 	if direct {
@@ -240,6 +313,7 @@ func (b *HybridBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 		b.mu.Lock()
 		p.progress = time.Time{}
+		p.failed = time.Now()
 		b.mu.Unlock()
 	} else if probe && len(bufs) > 0 {
 		// Send one probe exclusively on direct. Racing identical ciphertext

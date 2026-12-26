@@ -419,6 +419,20 @@ func TestRelayOverlayEndToEnd(t *testing.T) {
 				if packets == 0 {
 					t.Fatal("direct failure never used relay")
 				}
+				// Forged/unauthenticated UDP datagrams on the direct path must
+				// never promote direct progress even while relayed traffic flows.
+				for _, d := range direct {
+					d.rx <- bytes.Repeat([]byte{4, 0, 0, 0}, 16)
+				}
+				request()
+				for i, bind := range binds {
+					bind.mu.Lock()
+					progress := bind.peers[addresses[1-i]].progress
+					bind.mu.Unlock()
+					if !progress.IsZero() && time.Since(progress) <= 5*time.Second {
+						t.Fatal("unauthenticated direct packet promoted direct progress")
+					}
+				}
 				for i, d := range direct {
 					d.mu.Lock()
 					d.fail = false
@@ -426,6 +440,7 @@ func TestRelayOverlayEndToEnd(t *testing.T) {
 					binds[i].mu.Lock()
 					for _, p := range binds[i].peers {
 						p.probe = time.Now().Add(-31 * time.Second)
+						p.relayYield = time.Time{}
 					}
 					binds[i].mu.Unlock()
 				}
@@ -512,6 +527,15 @@ func TestHybridBindPaths(t *testing.T) {
 	direct.fail = false
 	must(t, bind.Send(data, ep))
 	must(t, bind.Send(data, ep))
+	_, e = read(ctx, b.ws)
+	must(t, e)
+	// Cookie responses (type 3) and stale pre-failure observations never confirm direct.
+	cookie := [][]byte{{3, 0, 0, 0, 1, 2, 3, 4}}
+	must(t, bind.Send(cookie, &endpoint{AddrPort: addr, observed: time.Now()}))
+	_, e = read(ctx, b.ws)
+	must(t, e)
+	transportMsg := [][]byte{{4, 0, 0, 0, 1, 2, 3, 4}}
+	must(t, bind.Send(transportMsg, &endpoint{AddrPort: addr, observed: time.Now().Add(-time.Second)}))
 	_, e = read(ctx, b.ws)
 	must(t, e)
 	// The owner signals authenticated progress after a successful direct exchange.

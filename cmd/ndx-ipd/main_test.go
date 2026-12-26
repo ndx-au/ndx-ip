@@ -176,7 +176,9 @@ func TestLoadBootstrapSecurityAndStrictJSON(t *testing.T) {
 	assertFailBeforeDB := func(t *testing.T, flagName, cfgPath string) {
 		t.Helper()
 		dataDir := filepath.Join(t.TempDir(), "empty-data")
-		err := run(t.Context(), []string{
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err := run(ctx, []string{
 			"serve",
 			"--mode", "1",
 			"--data-dir", dataDir,
