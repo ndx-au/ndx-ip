@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T00:17:44Z",
+  "reconciled_at": "2026-12-26T00:37:46Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "98f3c568de0b9fca1816fd82f181bd11be4f872ca2e20b3995648f4bbf92f469",
   "phases": {
@@ -235,9 +235,9 @@
     "P10": {
       "milestone": "M5",
       "title": "Async overlay accept, daemon hygiene, and race/CLI test gates",
-      "status": "in_progress",
-      "complete": false,
-      "earliest_eligible_slice": "P10-S06",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
       "required_slices": [
         {
           "id": "P10-S01",
@@ -333,13 +333,15 @@
             "P10-S04",
             "P10-S05"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T00:17:29Z",
-          "comments_count": 3,
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T00:37:37Z",
+          "comments_count": 4,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8078247726",
-            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8079933767"
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8079933767",
+            "https://github.com/ndx-au/ndx-ip/issues/19#issuecomment-8080318479",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51869801500"
           ],
           "blocking_evidence": []
         }
