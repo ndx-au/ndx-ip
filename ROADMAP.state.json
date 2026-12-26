@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T05:32:51Z",
+  "reconciled_at": "2026-12-26T05:44:58Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "5a51393a5688f6897d339152c81e1b8ccb555eddd1053b1c8f21a01e988d6a27",
   "phases": {
@@ -569,9 +569,9 @@
     "P12": {
       "milestone": "M6",
       "title": "Hot-reloadable ndx-relay and live-diffing overlay/transport",
-      "status": "in_progress",
-      "complete": false,
-      "earliest_eligible_slice": "P12-S06",
+      "status": "completed",
+      "complete": true,
+      "earliest_eligible_slice": null,
       "required_slices": [
         {
           "id": "P12-S01",
@@ -670,26 +670,29 @@
             "P12-S04",
             "P12-S05"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T05:32:45Z",
-          "comments_count": 3,
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T05:44:58Z",
+          "comments_count": 4,
           "verification_evidence": [
             "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8084906038",
             "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8085238838",
             "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8085622601",
+            "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8085829277",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51899053130",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51899058570",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51899184203",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51899188365",
             "https://github.com/ndx-au/ndx-ip/actions/runs/51902888656",
-            "https://github.com/ndx-au/ndx-ip/actions/runs/51902884530"
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51902884530",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51903591933",
+            "https://github.com/ndx-au/ndx-ip/actions/runs/51903586446"
           ],
           "blocking_evidence": []
         }
       ],
       "flags": [],
-      "notes": "Fix Pass 1 (ndx-phase-exec P12) resolved F01 on P12-S03 (#33) at 33884b0 (monotonic per-peer RosenpassFileProvider epoch persistence across Watch restarts, idempotent same-(key,epoch) Engine.applyPQUpdate handling, end-to-end RosenpassFileProvider PQ_STRICT live-diffing and rollback regression tests, green Go checks CI #51902888656/#51902884530), re-closed #33 as completed, retained phase-fix-P12.md, and left #36 (P12-S06) open for independent ndx-verify-phase P12 Pass 2."
+      "notes": "Independently verified PHASE_CLEAN in Pass 2 at 6f4bf37 (Fix Pass 1 implementation 33884b0); Pass 1 finding F01 (#33, P12-S03) verified fixed with isolated known-bad controls and zero races/regressions, phase-fix-P12.md deleted, #36 (P12-S06) closed as completed, and Milestone M6 (P11-P12) complete alongside P08, P09, and P10."
     },
     "P13": {
       "milestone": "M7",
