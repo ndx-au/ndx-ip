@@ -419,18 +419,42 @@ func TestRelayOverlayEndToEnd(t *testing.T) {
 				if packets == 0 {
 					t.Fatal("direct failure never used relay")
 				}
-				// Forged/unauthenticated UDP datagrams on the direct path must
-				// never promote direct progress even while relayed traffic flows.
-				for _, d := range direct {
-					d.rx <- bytes.Repeat([]byte{4, 0, 0, 0}, 16)
+				// Forged/unauthenticated UDP datagrams (types 1, 2, 3, and 4 from both
+				// the peer's known direct address and a spoofed/unknown UDP source)
+				// must be received/processed by HybridBind yet NEVER promote direct
+				// progress or hijack p.direct even while relayed traffic flows.
+				forgedTypes := []byte{1, 2, 3, 4}
+				spoofedSource := netip.MustParseAddrPort("198.51.100.99:59999")
+				sameIPRebindSpoof := netip.MustParseAddrPort("127.0.0.1:59998")
+				for i, d := range direct {
+					before := binds[i].directRxCount.Load()
+					for _, msgType := range forgedTypes {
+						pkt := bytes.Repeat([]byte{msgType, 0, 0, 0}, 37) // 148 B (valid WG handshake/transport size range)
+						d.inject(d.other.address, pkt)
+						d.inject(sameIPRebindSpoof, pkt)
+						d.inject(spoofedSource, pkt)
+					}
+					wantCount := before + uint64(len(forgedTypes)*3)
+					deadline := time.Now().Add(2 * time.Second)
+					for binds[i].directRxCount.Load() < wantCount && time.Now().Before(deadline) {
+						time.Sleep(5 * time.Millisecond)
+					}
+					if got := binds[i].directRxCount.Load(); got < wantCount {
+						t.Fatalf("direct receive did not observe forged packets: got %d want >= %d", got, wantCount)
+					}
 				}
 				request()
 				for i, bind := range binds {
 					bind.mu.Lock()
-					progress := bind.peers[addresses[1-i]].progress
+					p := bind.peers[addresses[1-i]]
+					progress := p.progress
+					directStr := p.direct.DstToString()
 					bind.mu.Unlock()
 					if !progress.IsZero() && time.Since(progress) <= 5*time.Second {
 						t.Fatal("unauthenticated direct packet promoted direct progress")
+					}
+					if directStr != direct[1-i].address.String() {
+						t.Fatalf("forged UDP packet hijacked p.direct: got %s want %s", directStr, direct[1-i].address.String())
 					}
 				}
 				for i, d := range direct {
@@ -637,11 +661,16 @@ func TestRelayReconnect(t *testing.T) {
 	}
 }
 
+type memoryPacket struct {
+	data []byte
+	from netip.AddrPort
+}
+
 type memoryBind struct {
 	mu      sync.Mutex
 	address netip.AddrPort
 	other   *memoryBind
-	rx      chan []byte
+	rx      chan memoryPacket
 	done    chan struct{}
 	fail    bool
 }
@@ -649,20 +678,29 @@ type memoryBind struct {
 func newMemoryPair() [2]*memoryBind {
 	var pair [2]*memoryBind
 	for i := range pair {
-		pair[i] = &memoryBind{address: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(50001+i)), rx: make(chan []byte, 128), done: make(chan struct{})}
+		pair[i] = &memoryBind{address: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(50001+i)), rx: make(chan memoryPacket, 128), done: make(chan struct{})}
 	}
 	pair[0].other = pair[1]
 	pair[1].other = pair[0]
 	return pair
+}
+func (m *memoryBind) inject(from netip.AddrPort, data []byte) {
+	m.rx <- memoryPacket{data: bytes.Clone(data), from: from}
 }
 func (m *memoryBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
 	return []conn.ReceiveFunc{func(p [][]byte, s []int, ep []conn.Endpoint) (int, error) {
 		select {
 		case <-m.done:
 			return 0, net.ErrClosed
-		case data := <-m.rx:
-			s[0] = copy(p[0], data)
-			ep[0] = &conn.StdNetEndpoint{AddrPort: m.other.address}
+		case pkt := <-m.rx:
+			s[0] = copy(p[0], pkt.data)
+			from := pkt.from
+			if !from.IsValid() {
+				m.other.mu.Lock()
+				from = m.other.address
+				m.other.mu.Unlock()
+			}
+			ep[0] = &conn.StdNetEndpoint{AddrPort: from}
 			return 1, nil
 		}
 	}}, m.address.Port(), nil
@@ -675,16 +713,17 @@ func (m *memoryBind) Close() error {
 	}
 	return nil
 }
-func (m *memoryBind) Send(p [][]byte, _ conn.Endpoint) error {
+func (m *memoryBind) Send(p [][]byte, ep conn.Endpoint) error {
 	m.mu.Lock()
 	fail := m.fail
+	src := m.address
 	m.mu.Unlock()
 	if fail {
 		return net.ErrClosed
 	}
 	for _, b := range p {
 		select {
-		case m.other.rx <- bytes.Clone(b):
+		case m.other.rx <- memoryPacket{data: bytes.Clone(b), from: src}:
 		default:
 		}
 	}
