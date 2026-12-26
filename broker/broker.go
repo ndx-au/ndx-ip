@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ndx-au/ndx-ip/core/identity"
@@ -76,17 +77,73 @@ func (restrictedStreams) Dial(context.Context, service.ServiceRef) (net.Conn, se
 }
 func (restrictedStreams) Listen(service.ServiceRef) (service.Listener, error) { return nil, denied }
 
+// PoolConfig configures bounded per-(capability, generation) HTTP/2 transport
+// pooling inside Server. The zero value enables pooling with safe bounded defaults.
+type PoolConfig struct {
+	Disable              bool
+	MaxEntries           int
+	MaxIdleConnsPerEntry int
+	IdleTimeout          time.Duration
+}
+
+const (
+	defaultPoolMaxEntries   = 64
+	defaultPoolMaxIdleConns = 2
+	defaultPoolIdleTimeout  = 30 * time.Second
+)
+
+// poolKey covers every authority-defining dimension of service.VerifiedService
+// (matching SameAuthority) so pooled HTTP/2 transports are never shared across
+// capabilities, grants, actions, consequence classes, services, peers, or generations.
+type poolKey struct {
+	network    w.ID
+	generation uint64
+	capability w.ID
+	grant      w.ID
+	peer       service.PeerIdentity
+	ref        service.ServiceRef
+}
+
+func makePoolKey(v service.VerifiedService) poolKey {
+	return poolKey{
+		network:    v.Network,
+		generation: v.Generation,
+		capability: v.Capability,
+		grant:      v.Grant,
+		peer:       v.Peer,
+		ref:        v.Ref,
+	}
+}
+
+type poolEntry struct {
+	key      poolKey
+	lifetime context.Context
+	tr       *http.Transport
+	stopLife func() bool
+	lastUsed time.Time
+}
+
 type Server struct {
 	Diagnostics func() Status
+	Pool        PoolConfig
 	restrictedStreams
-	engine  *transport.Engine
-	slots   chan struct{}
-	mu      sync.Mutex
-	pending map[string]time.Time
+	engine    *transport.Engine
+	slots     chan struct{}
+	mu        sync.Mutex
+	pending   map[string]time.Time
+	poolMu    sync.Mutex
+	pool      map[poolKey]*poolEntry
+	closed    bool
+	poolDials atomic.Uint64
 }
 
 func New(e *transport.Engine) *Server {
-	return &Server{engine: e, slots: make(chan struct{}, 32), pending: make(map[string]time.Time)}
+	return &Server{
+		engine:  e,
+		slots:   make(chan struct{}, 32),
+		pending: make(map[string]time.Time),
+		pool:    make(map[poolKey]*poolEntry),
+	}
 }
 
 var _ service.Overlay = (*Server)(nil)
@@ -96,8 +153,162 @@ func (s *Server) Verify(ref service.ServiceRef) (service.VerifiedService, error)
 	return s.engine.Verify(ref)
 }
 
-// Close deactivates the engine. Cancel the Serve context to stop accepting IPC.
-func (s *Server) Close() error { return s.engine.Close() }
+func (s *Server) closePool(markClosed bool) {
+	s.poolMu.Lock()
+	if markClosed {
+		s.closed = true
+	}
+	entries := make([]*poolEntry, 0, len(s.pool))
+	for k, e := range s.pool {
+		entries = append(entries, e)
+		delete(s.pool, k)
+	}
+	s.poolMu.Unlock()
+	for _, e := range entries {
+		if e.stopLife != nil {
+			e.stopLife()
+		}
+		e.tr.CloseIdleConnections()
+	}
+}
+
+func (s *Server) evictEntry(key poolKey, target *poolEntry) {
+	s.poolMu.Lock()
+	if cur, ok := s.pool[key]; ok && cur == target {
+		delete(s.pool, key)
+	}
+	s.poolMu.Unlock()
+	target.tr.CloseIdleConnections()
+}
+
+func (s *Server) poolSize() int {
+	s.poolMu.Lock()
+	defer s.poolMu.Unlock()
+	return len(s.pool)
+}
+
+func (s *Server) newTransport(lifetime context.Context, decision service.VerifiedService, maxIdle int, idleTimeout time.Duration) *http.Transport {
+	ref := decision.Ref
+	return &http.Transport{
+		ForceAttemptHTTP2:      true,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16384,
+		MaxIdleConns:           maxIdle,
+		MaxIdleConnsPerHost:    maxIdle,
+		IdleConnTimeout:        idleTimeout,
+		DialTLSContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			if lifetime.Err() != nil {
+				return nil, denied
+			}
+			dctx, dcancel := context.WithCancel(dialCtx)
+			stop := context.AfterFunc(lifetime, dcancel)
+			s.poolDials.Add(1)
+			conn, current, err := s.engine.Dial(dctx, ref)
+			stop()
+			dcancel()
+			if err == nil && (lifetime.Err() != nil || !current.SameAuthority(decision)) {
+				conn.Close()
+				return nil, denied
+			}
+			return conn, err
+		},
+	}
+}
+
+func (s *Server) acquireTransport(lifetime context.Context, decision service.VerifiedService) (*http.Transport, func()) {
+	maxIdle := s.Pool.MaxIdleConnsPerEntry
+	if maxIdle <= 0 {
+		maxIdle = defaultPoolMaxIdleConns
+	}
+	idleTimeout := s.Pool.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultPoolIdleTimeout
+	}
+	if s.Pool.Disable || lifetime == nil || lifetime.Err() != nil {
+		tr := s.newTransport(lifetime, decision, 1, idleTimeout)
+		return tr, tr.CloseIdleConnections
+	}
+	maxEntries := s.Pool.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultPoolMaxEntries
+	}
+	key := makePoolKey(decision)
+	now := time.Now()
+	var evicted []*poolEntry
+
+	s.poolMu.Lock()
+	if s.closed {
+		s.poolMu.Unlock()
+		tr := s.newTransport(lifetime, decision, 1, idleTimeout)
+		return tr, tr.CloseIdleConnections
+	}
+	if s.pool == nil {
+		s.pool = make(map[poolKey]*poolEntry)
+	}
+	if cur, ok := s.pool[key]; ok {
+		if cur.lifetime == lifetime && lifetime.Err() == nil {
+			cur.lastUsed = now
+			tr := cur.tr
+			s.poolMu.Unlock()
+			return tr, func() {}
+		}
+		delete(s.pool, key)
+		evicted = append(evicted, cur)
+	}
+	for len(s.pool) >= maxEntries {
+		var oldestKey poolKey
+		var oldest *poolEntry
+		for k, e := range s.pool {
+			if oldest == nil || e.lastUsed.Before(oldest.lastUsed) {
+				oldestKey = k
+				oldest = e
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(s.pool, oldestKey)
+		evicted = append(evicted, oldest)
+	}
+	tr := s.newTransport(lifetime, decision, maxIdle, idleTimeout)
+	entry := &poolEntry{
+		key:      key,
+		lifetime: lifetime,
+		tr:       tr,
+		lastUsed: now,
+	}
+	entry.stopLife = context.AfterFunc(lifetime, func() {
+		s.evictEntry(key, entry)
+	})
+	if lifetime.Err() != nil {
+		s.poolMu.Unlock()
+		entry.stopLife()
+		for _, e := range evicted {
+			if e.stopLife != nil {
+				e.stopLife()
+			}
+			e.tr.CloseIdleConnections()
+		}
+		return tr, tr.CloseIdleConnections
+	}
+	s.pool[key] = entry
+	s.poolMu.Unlock()
+
+	for _, e := range evicted {
+		if e.stopLife != nil {
+			e.stopLife()
+		}
+		e.tr.CloseIdleConnections()
+	}
+	return tr, func() {}
+}
+
+// Close evicts and closes all pooled transports and deactivates the engine.
+// Cancel the Serve context to stop accepting IPC.
+func (s *Server) Close() error {
+	s.closePool(true)
+	return s.engine.Close()
+}
 
 // Serve takes ownership of l. Injected listeners must authenticate their callers.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
@@ -109,6 +320,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { h.Close() })
 	defer stop()
 	defer h.Close()
+	defer s.closePool(false)
 	err := h.Serve(l)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -321,17 +533,8 @@ func (s *Server) call(ctx, lifetime context.Context, decision service.VerifiedSe
 	defer cancel()
 	stopLife := context.AfterFunc(lifetime, cancel)
 	defer stopLife()
-	// A fresh transport prevents HTTP/2 reuse across capability boundaries.
-	tr := &http.Transport{ForceAttemptHTTP2: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
-		DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-			conn, current, err := s.engine.Dial(ctx, ref)
-			if err == nil && (lifetime.Err() != nil || !current.SameAuthority(decision)) {
-				conn.Close()
-				return nil, denied
-			}
-			return conn, err
-		}}
-	defer tr.CloseIdleConnections()
+	tr, cleanup := s.acquireTransport(lifetime, decision)
+	defer cleanup()
 	if c.Path == "" {
 		c.Path = "/" + string(ref.Name)
 	}
