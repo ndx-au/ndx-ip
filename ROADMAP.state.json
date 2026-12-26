@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T01:50:13Z",
+  "reconciled_at": "2026-12-26T02:42:03Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "751e4201566759f4c08fd4b1008a5a772e493bfe8482855fa00dd5fa5ebdcdb7",
   "phases": {
@@ -444,9 +444,9 @@
     "P11": {
       "milestone": "M6",
       "title": "Compacted authority checkpoints and dynamic ndx-ipd operations",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
-      "earliest_eligible_slice": "P11-S01",
+      "earliest_eligible_slice": "P11-S06",
       "required_slices": [
         {
           "id": "P11-S01",
@@ -454,11 +454,13 @@
           "issue_number": 25,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/25",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T01:48:25Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:39Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/25#issuecomment-8082693127"
+          ],
           "blocking_evidence": []
         },
         {
@@ -469,11 +471,13 @@
           "depends_on": [
             "P11-S01"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T01:48:43Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:42Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/26#issuecomment-8082693972"
+          ],
           "blocking_evidence": []
         },
         {
@@ -484,11 +488,13 @@
           "depends_on": [
             "P11-S02"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T01:48:59Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:45Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/27#issuecomment-8082694921"
+          ],
           "blocking_evidence": []
         },
         {
@@ -499,11 +505,13 @@
           "depends_on": [
             "P11-S03"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T01:49:16Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:48Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/28#issuecomment-8082695803"
+          ],
           "blocking_evidence": []
         },
         {
@@ -514,11 +522,13 @@
           "depends_on": [
             "P11-S04"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T01:49:34Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T02:41:51Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/29#issuecomment-8082696597"
+          ],
           "blocking_evidence": []
         },
         {
@@ -535,14 +545,16 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T01:49:53Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "updated_at": "2026-12-26T02:41:53Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/30#issuecomment-8082697448"
+          ],
           "blocking_evidence": []
         }
       ],
       "flags": [],
-      "notes": "Verified upstream ndx-au/NDX-Protocol-docs@49ad019 (pinned 3e30f3b): v3.0-draft already defines compacted cold sync via cumulative root-signed AuthorityCheckpoint + NetworkManifest.Minimum / trusted checkpoint ID anchor with zero wire-format changes required."
+      "notes": "Implementation slices P11-S01 through P11-S05 (#25-#29) completed and verified at 3ce2b904a48305ee68b05693ac3c98b014cfb70a; P11-S06 (#30) remains OPEN for independent ndx-verify-phase P11 review."
     },
     "P12": {
       "milestone": "M6",
