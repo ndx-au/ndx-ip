@@ -32,6 +32,7 @@ type Table struct {
 	evidence               map[w.ID][32]byte
 	handles                w.Handles
 	local, network         w.ID
+	profile                w.Profile
 	generation, start, end uint64
 	peers                  map[w.ID]Peer
 	byIP                   map[netip.Addr]w.ID
@@ -85,11 +86,14 @@ func CompileView(pin *enrollment.Pin, raw [][]byte, local w.ID, now uint64) (*Ta
 
 func (t *Table) Generation() uint64 { return t.generation }
 func (t *Table) Network() w.ID      { return t.network }
+func (t *Table) Profile() w.Profile { return t.profile }
+func (t *Table) PQStrict() bool     { return t.profile == w.ProfilePQStrict }
 
 func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uint64) (*Table, error) {
+	manifest := records[pin.ManifestID].Body.Fields.(w.NetworkManifest)
 	t := &Table{
 		evidence: make(map[w.ID][32]byte),
-		ids:      map[serviceKey]w.ID{}, local: local, network: pin.Network, generation: pin.Generation,
+		ids:      map[serviceKey]w.ID{}, local: local, network: pin.Network, profile: manifest.Profile, generation: pin.Generation,
 		start: now, end: ^uint64(0), denied: slices.Clone(pin.Denied),
 		peers: map[w.ID]Peer{}, byIP: map[netip.Addr]w.ID{},
 		rules: map[rule]service.VerifiedService{}, records: map[w.ID][]w.ServiceRecord{},
@@ -98,7 +102,7 @@ func compile(pin *enrollment.Pin, records map[w.ID]w.Record, local w.ID, now uin
 		return nil, w.Fail(w.REVOKED, "local device")
 	}
 	sites := map[uint16]w.Token{}
-	for _, s := range records[pin.ManifestID].Body.Fields.(w.NetworkManifest).Sites {
+	for _, s := range manifest.Sites {
 		sites[s.Subnet] = s.Label
 	}
 	var view w.PeerView

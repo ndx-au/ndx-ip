@@ -72,7 +72,16 @@ func readMode(raws [][]byte, pin Pin, now uint64, mode w.Mode) (*evidence, error
 		return nil, err
 	}
 	m := r.Body.Fields.(w.NetworkManifest)
-	if m.Mode != mode || m.Profile != 1 || m.Zone != pin.Authority.Zone || m.Network != pin.Network || m.Prefix != pin.Prefix || m.Prefix[0] != 0xfd || w.Digest("KEYS", m.Directory) != pin.Directory || r.Body.Sequence < pin.Manifest || mode == 0 && len(m.Relays) != 0 {
+	if pin.Profile != 0 && pin.Profile != w.ProfileStandard && pin.Profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile")
+	}
+	if m.Profile != w.ProfileStandard && m.Profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile")
+	}
+	if pin.Profile == w.ProfilePQStrict && m.Profile != w.ProfilePQStrict {
+		return nil, w.Fail(w.POLICY, "profile downgrade")
+	}
+	if m.Mode != mode || m.Zone != pin.Authority.Zone || m.Network != pin.Network || m.Prefix != pin.Prefix || m.Prefix[0] != 0xfd || w.Digest("KEYS", m.Directory) != pin.Directory || r.Body.Sequence < pin.Manifest || mode == 0 && len(m.Relays) != 0 {
 		return nil, invalid
 	}
 	if r.Body.Sequence == pin.Manifest && pin.ManifestID != (w.ID{}) && r.Body.ID() != pin.ManifestID {
@@ -538,6 +547,7 @@ func verify(pin *Pin, data []byte, now uint64, out *map[w.ID]w.Record) error {
 		return err
 	}
 	pin.ManifestID = b.Manifest
+	pin.Profile = e.manifest.Profile
 	pin.Floors = c.Floors
 	pin.Denied = c.Denied
 	pin.VerifiedAt = now

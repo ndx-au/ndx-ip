@@ -382,6 +382,11 @@ type (
 )
 
 const (
+	ProfileStandard Profile = 1
+	ProfilePQStrict Profile = 2
+)
+
+const (
 	Ed25519 Algorithm = iota + 1
 	MLDSA65
 	MLDSA87

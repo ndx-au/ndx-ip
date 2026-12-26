@@ -136,6 +136,7 @@ func online(raw [][]byte, pin *Pin, now uint64) (*Zone, error) {
 	}
 	p.ManifestID = e.byKind[32][0]
 	p.Manifest = e.records[p.ManifestID].Body.Sequence
+	p.Profile = e.manifest.Profile
 	p.Generation, p.Checkpoint, p.VerifiedAt = gen, cid, now
 	p.Floors, p.Denied, p.Tombstones = c.Floors, c.Denied, tombs
 	p.Last = cid
