@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T03:46:29Z",
+  "reconciled_at": "2026-12-26T04:51:21Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "5a51393a5688f6897d339152c81e1b8ccb555eddd1053b1c8f21a01e988d6a27",
   "phases": {
@@ -569,9 +569,9 @@
     "P12": {
       "milestone": "M6",
       "title": "Hot-reloadable ndx-relay and live-diffing overlay/transport",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
-      "earliest_eligible_slice": "P12-S01",
+      "earliest_eligible_slice": "P12-S06",
       "required_slices": [
         {
           "id": "P12-S01",
@@ -579,11 +579,13 @@
           "issue_number": 31,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/31",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T03:45:54Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:22Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/31#issuecomment-8084901885"
+          ],
           "blocking_evidence": []
         },
         {
@@ -594,11 +596,13 @@
           "depends_on": [
             "P12-S01"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T03:45:56Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:25Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/32#issuecomment-8084902729"
+          ],
           "blocking_evidence": []
         },
         {
@@ -607,11 +611,13 @@
           "issue_number": 33,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/33",
           "depends_on": [],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T03:45:57Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:28Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/33#issuecomment-8084903482"
+          ],
           "blocking_evidence": []
         },
         {
@@ -623,11 +629,13 @@
             "P12-S02",
             "P12-S03"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T03:45:59Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:31Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/34#issuecomment-8084904348"
+          ],
           "blocking_evidence": []
         },
         {
@@ -638,11 +646,13 @@
           "depends_on": [
             "P12-S03"
           ],
-          "observed_state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-26T03:46:00Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "observed_state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-26T04:50:34Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/35#issuecomment-8084905206"
+          ],
           "blocking_evidence": []
         },
         {
@@ -659,14 +669,16 @@
           ],
           "observed_state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-26T03:46:01Z",
-          "comments_count": 0,
-          "verification_evidence": [],
+          "updated_at": "2026-12-26T04:50:35Z",
+          "comments_count": 1,
+          "verification_evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/36#issuecomment-8084906038"
+          ],
           "blocking_evidence": []
         }
       ],
       "flags": [],
-      "notes": "Composed 6 workslices (#31-#36); P12-S01 is the earliest eligible slice (P12-S03 is also unblocked on disjoint overlay/transport packages)."
+      "notes": "Implementation slices P12-S01 through P12-S05 (#31-#35) implemented, verified at final implementation SHA ff2b933, pushed to origin/overhaul/roadmap-m5-m7, and closed as completed. P12-S06 (#36) remains OPEN for independent ndx-verify-phase P12 review."
     },
     "P13": {
       "milestone": "M7",
