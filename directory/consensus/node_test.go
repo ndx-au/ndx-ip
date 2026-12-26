@@ -378,3 +378,124 @@ func TestHTTPSClientReuseAndClose(t *testing.T) {
 		t.Fatalf("expected 0 dials after Close(), got %d", dialCount.Load())
 	}
 }
+
+func TestConfChangeAndSnapshotKnownBadControls(t *testing.T) {
+	t.Run("https-dynamic-peers-evict-and-deny", func(t *testing.T) {
+		c1, pin1 := makeTestCert(t)
+		c2, pin2 := makeTestCert(t)
+		c3, pin3 := makeTestCert(t)
+		roots := x509.NewCertPool()
+		roots.AddCert(c1.Leaf)
+		roots.AddCert(c2.Leaf)
+		roots.AddCert(c3.Leaf)
+
+		h := &HTTPS{
+			ID:     1,
+			Hosts:  map[uint64]string{1: "v1.example:9001", 2: "v2.example:9002"},
+			Pins:   map[uint64][32]byte{1: pin1, 2: pin2},
+			Config: TLS(c1, roots),
+		}
+		if h.client(2) == nil {
+			t.Fatal("expected client for peer 2")
+		}
+		// Duplicate SPKI pin for a different voter ID must be rejected.
+		if err := h.UpsertPeer(3, "v3.example:9003", pin2); err == nil {
+			t.Fatal("accepted duplicate SPKI pin across voter IDs")
+		}
+		// Invalid host must be rejected.
+		if err := h.UpsertPeer(3, "bad-host-no-port", pin3); err == nil {
+			t.Fatal("accepted invalid peer host")
+		}
+		// Valid peer 3 added, then peer 2 removed -> peer 2 client evicted and nil.
+		if err := h.UpsertPeer(3, "v3.example:9003", pin3); err != nil {
+			t.Fatal(err)
+		}
+		h.RemovePeer(2)
+		if h.client(2) != nil {
+			t.Fatal("expected nil client for removed peer 2")
+		}
+		if _, ok := h.pinOf(2); ok {
+			t.Fatal("removed peer 2 still present in Pins")
+		}
+		if _, ok := h.pinOf(3); !ok {
+			t.Fatal("added peer 3 missing from Pins")
+		}
+	})
+
+	t.Run("mismatched-or-unpinned-msgsnap-fails-closed", func(t *testing.T) {
+		n, _ := openTestNodeHarness(t)
+		// Store is at generation 0.
+		// 1. Mismatched generation snapshot (snapGen=5 != store.Generation()=0) fails Receive and persist.
+		badGenSnap := &pb.Snapshot{
+			Metadata: &pb.SnapshotMetadata{
+				Index:     proto.Uint64(10),
+				Term:      proto.Uint64(2),
+				ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}},
+			},
+			Data: number(5),
+		}
+		msg, err := proto.Marshal(&pb.Message{
+			Type:     pb.MsgSnap.Enum(),
+			From:     proto.Uint64(2),
+			To:       proto.Uint64(1),
+			Term:     proto.Uint64(2),
+			Snapshot: badGenSnap,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Receive(context.Background(), 2, msg); err == nil {
+			t.Fatal("Receive accepted generation-mismatched MsgSnap")
+		}
+		if err := n.persist(raft.Ready{Snapshot: badGenSnap}); err == nil {
+			t.Fatal("persist accepted generation-mismatched Snapshot")
+		}
+
+		// 2. Unpinned / unknown sender (from=99 not in voters) sending matching-generation MsgSnap fails Receive.
+		matchingSnap := &pb.Snapshot{
+			Metadata: &pb.SnapshotMetadata{
+				Index:     proto.Uint64(10),
+				Term:      proto.Uint64(2),
+				ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}},
+			},
+			Data: number(0),
+		}
+		unpinnedMsg, err := proto.Marshal(&pb.Message{
+			Type:     pb.MsgSnap.Enum(),
+			From:     proto.Uint64(99),
+			To:       proto.Uint64(1),
+			Term:     proto.Uint64(2),
+			Snapshot: matchingSnap,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Receive(context.Background(), 99, unpinnedMsg); err == nil {
+			t.Fatal("Receive accepted MsgSnap from unpinned sender")
+		}
+
+		// 3. Invalid ConfState (< 3 voters or missing local ID) fails validateSnapshot.
+		smallSnap := &pb.Snapshot{
+			Metadata: &pb.SnapshotMetadata{
+				Index:     proto.Uint64(10),
+				Term:      proto.Uint64(2),
+				ConfState: &pb.ConfState{Voters: []uint64{1, 2}},
+			},
+			Data: number(0),
+		}
+		if err := n.validateSnapshot(smallSnap); err == nil {
+			t.Fatal("validateSnapshot accepted < 3 voters")
+		}
+		missingSelf := &pb.Snapshot{
+			Metadata: &pb.SnapshotMetadata{
+				Index:     proto.Uint64(10),
+				Term:      proto.Uint64(2),
+				ConfState: &pb.ConfState{Voters: []uint64{2, 3, 4}},
+			},
+			Data: number(0),
+		}
+		if err := n.validateSnapshot(missingSelf); err == nil {
+			t.Fatal("validateSnapshot accepted snapshot missing local ID")
+		}
+	})
+}

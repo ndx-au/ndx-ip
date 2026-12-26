@@ -81,7 +81,9 @@ func TestBootstrap(t *testing.T) {
 		"duplicate admins": func(x *bootstrap) { x.Admins = []string{a, strings.ToUpper(a)} },
 		"zero admin":       func(x *bootstrap) { x.Admins = []string{strings.Repeat("0", 64)} },
 		"invalid viewer":   func(x *bootstrap) { x.Viewers = map[string]string{v: "invalid"} },
-		"zero viewer spki": func(x *bootstrap) { x.Viewers = map[string]string{strings.Repeat("0", 64): identity.DeviceID{1}.String()} },
+		"zero viewer spki": func(x *bootstrap) {
+			x.Viewers = map[string]string{strings.Repeat("0", 64): identity.DeviceID{1}.String()}
+		},
 		"missing voters":   func(x *bootstrap) { x.Pin.OnlineMode = 2 },
 		"duplicate voters": func(x *bootstrap) { x.Pin.OnlineMode = 2; x.Voters = map[uint64]string{1: a, 2: v, 3: a} },
 	} {
@@ -239,5 +241,24 @@ func TestLoadBootstrapSecurityAndStrictJSON(t *testing.T) {
 		trailing := append(append([]byte(nil), rawValid...), []byte(" {}")...)
 		check(t, os.WriteFile(p, trailing, 0600))
 		assertFailBeforeDB(t, "--bootstrap", p)
+	})
+
+	t.Run("mode1-rejects-raft-join", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "mode1-join")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err := run(ctx, []string{
+			"serve",
+			"--mode", "1",
+			"--raft-join",
+			"--data-dir", dataDir,
+			"--listen", "127.0.0.1:0",
+			"--tls-cert", certPath,
+			"--tls-key", keyPath,
+			"--bootstrap", goodPath,
+		})
+		if err == nil {
+			t.Fatal("mode 1 accepted --raft-join")
+		}
 	})
 }

@@ -168,4 +168,71 @@ If the directory stream disconnects and `DNSStaleGrace` (up to `300s`) is config
 - Positive DNS answers remain available with `TTL 0` during the grace window for troubleshooting and discovery.
 - Service admission (`Engine.Dial`, `Engine.Listen`, `resolver.Lookup`) fails closed immediately when the view expires.
 
-Read [ADR 0002](decisions/0002-directory-publication.md) for consensus and archive guarantees.
+Read [ADR 0002](decisions/0002-directory-publication.md) and [ADR 0004](decisions/0004-compacted-checkpoints-and-dynamic-directory.md) for consensus, compacted checkpoint, and archive guarantees.
+
+## Step 7: Dynamic viewers, live relay mappings, and admin rotation
+
+`ndx-ipd` derives active viewer TLS SPKIs directly from verified `IPNodeRecord.TLS` digests in `directory.db`.
+`bootstrap.Viewers` is optional; enrolling a new device through `POST /v3/records` immediately authorizes its certificate SPKI without restarting `ndx-ipd`, and revoking a device immediately denies future `/v3/view`, `/v3/stream`, and `/v3/diagnostics` requests with HTTP `403`.
+
+Authorized admins can also update short-lived relay handle mappings and rotate admin SPKIs live without restarting `ndx-ipd`:
+
+- `POST /v3/mappings` (`{"mappings":[...]}`): replicates updated short-lived relay handle mappings across Mode 1 or Mode 2 without advancing signed directory `Generation`, immediately pushing refreshed `PeerView.Handles` to active `/v3/stream` subscribers.
+- `POST /v3/admins` (`{"admins":["<64-hex-spki>",...]}`): replicates a non-empty list of distinct non-zero admin SHA-256 SPKI digests, immediately authorizing new admins and rejecting removed admins with HTTP `403`.
+
+## Step 8: Mode 2 voter replacement and backup/restore runbook
+
+Use single-step overlapping-majority replacement (`3 -> 4 -> 3` or `5 -> 6 -> 5`) to replace a failed or retiring Mode 2 Raft voter without downtime or unauthenticated snapshots.
+Never reduce a live cluster below 3 voters, and never copy `raft.db` from one voter to another.
+
+<!-- ndx-ste-mode: procedure -->
+
+### Online backup and archive verification
+
+1. Take a consistent read-only `bbolt` backup from a healthy voter using `Store.Backup(dstPath)` (writes a private `0600` temp file in the destination directory and renames atomically).
+2. Verify the backup independently before moving or restoring it by opening it with `state.Open` and calling `Store.VerifyArchive()`.
+3. Keep the backup restricted to mode `0600` on private storage. Never overwrite a live voter's `directory.db` with an older backup.
+
+### Replace a failed Mode 2 voter (`{1,2,3} -> {1,2,3,4} -> {1,2,4}`)
+
+1. Confirm that the remaining healthy voters (`1` and `2`) hold quorum (`GET /v3/diagnostics` reports an active `raft_leader` and consistent `generation`).
+2. Permanently stop and fence the failed voter (`3`).
+3. Prepare the replacement host (`4`) with a unique Raft ID (`4`), a distinct mutual TLS certificate (`dir4.pem` / `dir4.key`), and a `0700` data directory (`/var/lib/ndx-ipd-4`):
+   - **If the cluster WAL has compacted past index 1:** seed `/var/lib/ndx-ipd-4/directory.db` with a fresh `Store.Backup` taken from the healthy leader and verified with `Store.VerifyArchive()`. Leave `raft.db` absent.
+   - **If the cluster WAL still retains index 1:** leave both `directory.db` and `raft.db` absent so voter `4` catches up purely by log replay.
+4. Start the replacement voter with `--raft-join` and `--raft-id 4` (listing existing voters and voter `4` in `--raft-peers` and `bootstrap.Voters`):
+
+```sh
+./bin/ndx-ipd serve \
+  --mode 2 \
+  --raft-id 4 \
+  --raft-join \
+  --raft-peers '1=dir1.example:9443,2=dir2.example:9443,3=dir3.example:9443,4=dir4.example:9443' \
+  --data-dir /var/lib/ndx-ipd-4 \
+  --listen ':9443' \
+  --tls-cert /etc/ndx-ipd/dir4.pem \
+  --tls-key /etc/ndx-ipd/dir4.key \
+  --bootstrap /etc/ndx-ipd/bootstrap-join.json
+```
+
+5. As an authenticated admin, add voter `4` (`3 -> 4`) through `POST /v3/voters` on the healthy cluster:
+
+```json
+{"action":"add","id":4,"host":"dir4.example:9443","pin":"<voter-4-sha256-spki-hex>"}
+```
+
+6. Verify that voter `4` catches up and serves quorum-backed reads (`GET /v3/diagnostics` and `GET /v3/view` on voter `4` return HTTP `200` at the current `generation`).
+   For post-compaction catch-up, voter `4` accepts an authenticated `MsgSnap` only from a pinned cluster voter and only when the snapshot generation matches its locally verified `directory.db` generation.
+7. As an authenticated admin, remove failed voter `3` (`4 -> 3`) through `POST /v3/voters`:
+
+```json
+{"action":"remove","id":3}
+```
+
+8. Verify that voter `3` is immediately rejected on `/raft` with HTTP `403`, new commits replicate across `{1,2,4}`, and restarting any surviving voter restores the persisted `{1,2,4}` `ConfState` cleanly from `raft.db`.
+
+### Failure handling
+
+- **Archive generation mismatch:** If a write committed on the leader between `Store.Backup` and `POST /v3/voters` (`add`), voter `4` rejects the mismatched `MsgSnap` fail-closed. Stop voter `4`, delete its uninitialized `raft.db`, re-seed `directory.db` from a fresh verified `Store.Backup` during a quiet write window, and restart voter `4`.
+- **Corrupted backup:** `Store.VerifyArchive()` or `state.Open` fails closed before joining; discard the backup and take a fresh `Store.Backup` from a verified healthy voter.
+- **Invalid membership transition:** Attempting to remove a voter at size `3`, exceed `6` voters, or add a duplicate ID or SPKI returns HTTP `409` and leaves active membership unchanged.

@@ -108,10 +108,11 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&config, "bundle", "", "alias for --bootstrap")
 	id := fs.Uint64("raft-id", 0, "local voter ID")
 	peers := fs.String("raft-peers", "", "comma-separated id=host:port entries")
+	join := fs.Bool("raft-join", false, "join an existing Mode 2 cluster as a replacement voter")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "") {
+	if fs.NArg() != 0 || *dir == "" || config == "" || (*mode != 1 && *mode != 2) || *mode == 1 && (*id != 0 || *peers != "" || *join) {
 		return invalid
 	}
 	b, err := loadBootstrap(config, os.Geteuid())
@@ -185,7 +186,18 @@ func run(ctx context.Context, args []string) error {
 	defer cancel()
 	var voter *consensus.Node
 	if *mode == 2 {
-		voter, err = consensus.Start(filepath.Join(*dir, "raft.db"), *id, ids, store, link)
+		raftPath := filepath.Join(*dir, "raft.db")
+		if *join {
+			existing := make([]uint64, 0, len(ids))
+			for _, v := range ids {
+				if v != *id {
+					existing = append(existing, v)
+				}
+			}
+			voter, err = consensus.StartJoin(raftPath, *id, existing, store, link)
+		} else {
+			voter, err = consensus.Start(raftPath, *id, ids, store, link)
+		}
 		if err != nil {
 			return err
 		}
@@ -298,7 +310,7 @@ func (b bootstrap) authorize() (*snapshot.API, crypto.KeyPair, error) {
 		}
 		api.Viewers[h] = w.ID(v)
 	}
-	if api.Mode == 1 && len(b.Voters) != 0 || api.Mode == 2 && len(b.Voters) != 3 && len(b.Voters) != 5 {
+	if api.Mode == 1 && len(b.Voters) != 0 || api.Mode == 2 && (len(b.Voters) < 3 || len(b.Voters) > 6) {
 		return nil, crypto.KeyPair{}, invalid
 	}
 	used := map[[32]byte]bool{}

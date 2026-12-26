@@ -50,7 +50,7 @@ func index(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
 
 // Open verifies the last transition at commit time, replaying legacy archives
 // once. Publication always checks current validity again.
-func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollment.Mapping) (*Store, error) {
+func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollment.Mapping) (store *Store, err error) {
 	if w.Digest("KEYS", key.Public()) != p.Directory || p.OnlineMode < 1 || p.OnlineMode > 2 {
 		return nil, invalid
 	}
@@ -66,6 +66,13 @@ func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollm
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if recover() != nil {
+			_ = db.Close()
+			store = nil
+			err = invalid
+		}
+	}()
 	s := &Store{sealKey: sealKey, mappings: slices.Clone(mappings), db: db, key: key, pin: p, viewers: map[[32]byte]w.ID{}, changed: make(chan struct{})}
 	err = db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(archive)
@@ -247,9 +254,14 @@ func (s *Store) replay(tx *bolt.Tx, migrate bool) error {
 }
 
 // VerifyArchive independently replays all archived generations and checks the live tip.
-func (s *Store) VerifyArchive() error {
+func (s *Store) VerifyArchive() (err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	defer func() {
+		if recover() != nil {
+			err = invalid
+		}
+	}()
 	return s.db.View(func(tx *bolt.Tx) error {
 		if s.zone == nil {
 			k, _ := tx.Bucket(archive).Cursor().Last()

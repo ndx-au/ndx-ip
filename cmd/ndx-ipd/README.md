@@ -33,12 +33,12 @@ base64. Fixed-size IDs use byte arrays.
 | DirectorySeed | Ed25519 directory signing seed matching the manifest |
 | CA | PEM trust anchors for mutual TLS |
 | Admins | List of hexadecimal SHA-256 digests of authorized writer certificate SPKIs |
-| Viewers | Map from certificate SPKI digest to a viewer's `ndi:` identity |
+| Viewers | Optional static map from certificate SPKI digest to a viewer's `ndi:` identity (active viewers are derived dynamically from verified `IPNodeRecord.TLS` digests) |
 | Records | Optional initial set of signed public envelopes |
 | DNSViewer | Local viewer's `ndi:` identity |
 | Suffix, DNSStaleGrace | Default `ndx.internal.` and 0 seconds. Maximum grace is 300 seconds |
 | Mappings | Optional short-lived `enrollment.Mapping` entries from authenticated relay sessions |
-| Voters | Map from Raft ID to a distinct certificate SPKI digest for Mode 2 |
+| Voters | Map from Raft ID to a distinct certificate SPKI digest for Mode 2 (3 to 5 steady-state; up to 6 during `--raft-join` replacement) |
 
 On the provisioning system, use `Network.OnlineRecords(mode, 1, zeroID, nil, now)`
 to prepare the first set. Keep the root, site and device seeds on that system.
@@ -75,6 +75,14 @@ envelopes and 64 MiB.
 - Use `POST /v3/rollback?expected_generation=N&target=K` with a newly authorized
   graph that restores earlier names or services. Advance changed record
   sequences and retain current restrictions.
+- Use `POST /v3/mappings` (admin-authenticated JSON `{"mappings":[...]}`) to
+  replace short-lived relay handle mappings live without advancing signed
+  directory generation.
+- Use `POST /v3/admins` (admin-authenticated JSON `{"admins":[...]}`) to rotate
+  admin certificate SPKI digests live without restarting `ndx-ipd`.
+- Use `POST /v3/voters` (Mode 2 admin-authenticated JSON
+  `{"action":"add"|"remove",...}`) with `--raft-join` for controlled
+  overlapping-majority voter replacement (`3 -> 4 -> 3` or `5 -> 6 -> 5`).
 
 After a disconnect, fetch a fresh view and verify continuity before use.
 Authorization expires with the view. Only positive DNS answers can use

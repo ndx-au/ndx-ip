@@ -97,6 +97,13 @@ Clients persist monotonic generation floors and will reject older generations wi
 4. Submit the graph to `POST /v3/rollback?expected_generation=N&target=K`.
 5. Make sure warm streaming clients and cold-booted clients converge on identical routes and DNS answers.
 
+## Procedure 5: Replace a Mode 2 Raft voter or restore from online backup
+
+<!-- ndx-ste-mode: description -->
+
+Use consistent `Store.Backup` snapshots verified with `Store.VerifyArchive()` and single-step overlapping-majority `POST /v3/voters` transitions (`3 -> 4 -> 3` or `5 -> 6 -> 5`).
+Follow Step 8 of the [Directory HA and DNS tutorial](directory-ha-dns-tutorial.md#step-8-mode-2-voter-replacement-and-backuprestore-runbook) and [ADR 0004](decisions/0004-compacted-checkpoints-and-dynamic-directory.md) for exact archive-seeding and recovery steps.
+
 ## Security verification checklist
 
 <!-- ndx-ste-mode: description -->

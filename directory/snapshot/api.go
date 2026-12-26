@@ -296,6 +296,57 @@ func (a *API) ServeHTTP(dst http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dst.WriteHeader(204)
+	case "POST /v3/voters":
+		if !a.isAdmin(id) {
+			dst.WriteHeader(403)
+			return
+		}
+		if a.Mode != 2 {
+			dst.WriteHeader(400)
+			return
+		}
+		mw, ok := a.Writer.(consensus.MembershipWriter)
+		if !ok {
+			dst.WriteHeader(400)
+			return
+		}
+		var req struct {
+			Action string `json:"action"`
+			ID     uint64 `json:"id"`
+			Host   string `json:"host"`
+			Pin    string `json:"pin"`
+		}
+		if err := decodeStrictJSON(dst, r.Body, &req); err != nil || req.ID == 0 {
+			dst.WriteHeader(400)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		switch req.Action {
+		case "add":
+			pin, err := parseSPKIDigest(req.Pin)
+			if err != nil || req.Host == "" {
+				dst.WriteHeader(400)
+				return
+			}
+			if err := mw.AddVoter(ctx, consensus.Voter{ID: req.ID, Host: req.Host, Pin: pin}); err != nil {
+				dst.WriteHeader(409)
+				return
+			}
+		case "remove":
+			if req.Host != "" || req.Pin != "" {
+				dst.WriteHeader(400)
+				return
+			}
+			if err := mw.RemoveVoter(ctx, req.ID); err != nil {
+				dst.WriteHeader(409)
+				return
+			}
+		default:
+			dst.WriteHeader(400)
+			return
+		}
+		dst.WriteHeader(204)
 	case "GET /v3/view", "GET /v3/stream":
 		dev, ok := a.resolveViewer(id)
 		if !ok {

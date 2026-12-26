@@ -35,6 +35,20 @@ type RuntimeWriter interface {
 	SubmitAdmins(context.Context, [][32]byte) error
 }
 
+// Voter describes a Mode 2 Raft cluster member for controlled ConfChange transitions.
+type Voter struct {
+	ID   uint64   `json:"id"`
+	Host string   `json:"host,omitempty"`
+	Pin  [32]byte `json:"pin,omitempty"`
+}
+
+// MembershipWriter executes controlled single-voter overlapping-majority transitions.
+type MembershipWriter interface {
+	AddVoter(context.Context, Voter) error
+	RemoveVoter(context.Context, uint64) error
+	Voters() []uint64
+}
+
 type Single struct{ Store *state.Store }
 
 func (s Single) Submit(ctx context.Context, m state.Mutation) error {
@@ -80,6 +94,8 @@ type Node struct {
 	mu             sync.RWMutex
 	id             uint64
 	voters         []uint64
+	peers          map[uint64]Voter
+	join           bool
 	admins         [][32]byte
 	onAdmins       func([][32]byte)
 	r              raft.Node
@@ -112,20 +128,57 @@ func put(b *bolt.Bucket, k []byte, v proto.Message) error {
 	return b.Put(k, raw)
 }
 
-// Start retains every entry needed for catch-up. The local snapshot references the
-// immutable state archive by generation. No unauthenticated snapshot install
-// or runtime membership change is supported.
-func Start(path string, id uint64, voters []uint64, s *state.Store, t Transport) (*Node, error) {
+func validVoterIDs(ids []uint64, minCount, maxCount int) bool {
+	if len(ids) < minCount || len(ids) > maxCount {
+		return false
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	return sorted[0] != 0 && len(slices.Compact(slices.Clone(sorted))) == len(sorted)
+}
+
+func initialPeersFromTransport(t Transport) map[uint64]Voter {
+	peers := map[uint64]Voter{}
+	if h, ok := t.(*HTTPS); ok {
+		hosts, pins := h.peerSnapshot()
+		for id, pin := range pins {
+			peers[id] = Voter{ID: id, Host: hosts[id], Pin: pin}
+		}
+	}
+	return peers
+}
+
+func startNode(path string, id uint64, voters []uint64, join bool, s *state.Store, t Transport) (*Node, error) {
 	ids := slices.Clone(voters)
 	slices.Sort(ids)
-	if len(ids) != 3 && len(ids) != 5 || len(slices.Compact(slices.Clone(ids))) != len(ids) || ids[0] == 0 || !slices.Contains(ids, id) || t == nil {
+	if id == 0 || t == nil || s == nil {
 		return nil, broken
+	}
+	if join {
+		if !validVoterIDs(ids, 3, 5) || slices.Contains(ids, id) {
+			return nil, broken
+		}
+	} else {
+		if !validVoterIDs(ids, 3, 6) || !slices.Contains(ids, id) {
+			return nil, broken
+		}
 	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{id: id, voters: ids, db: db, mem: raft.NewMemoryStorage(), store: s, link: t, stop: make(chan struct{}), done: make(chan struct{})}
+	n := &Node{
+		id:     id,
+		voters: ids,
+		peers:  initialPeersFromTransport(t),
+		join:   join,
+		db:     db,
+		mem:    raft.NewMemoryStorage(),
+		store:  s,
+		link:   t,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
 	err = db.Update(n.restore)
 	if err != nil {
 		db.Close()
@@ -135,6 +188,38 @@ func Start(path string, id uint64, voters []uint64, s *state.Store, t Transport)
 	go n.run()
 	return n, nil
 }
+
+// Start opens or initializes a Mode 2 Raft voter. Brand-new clusters require 3
+// or 5 voters; restarting an existing voter restores its persisted ConfState.
+func Start(path string, id uint64, voters []uint64, s *state.Store, t Transport) (*Node, error) {
+	return startNode(path, id, voters, false, s, t)
+}
+
+// StartJoin starts a replacement voter joining an existing 3- to 5-voter cluster.
+// When the cluster WAL still retains index 1, the store may start empty; after
+// WAL compaction, seed directory.db from a Store.Backup verified by VerifyArchive.
+func StartJoin(path string, id uint64, existingVoters []uint64, s *state.Store, t Transport) (*Node, error) {
+	return startNode(path, id, existingVoters, true, s, t)
+}
+
+func (n *Node) syncTransportPeers() {
+	h, ok := n.link.(*HTTPS)
+	if !ok || len(n.peers) == 0 {
+		return
+	}
+	_, curPins := h.peerSnapshot()
+	for id := range curPins {
+		if _, keep := n.peers[id]; !keep {
+			h.RemovePeer(id)
+		}
+	}
+	for id, v := range n.peers {
+		if v.Host != "" && v.Pin != ([32]byte{}) {
+			_ = h.UpsertPeer(id, v.Host, v.Pin)
+		}
+	}
+}
+
 func (n *Node) restore(tx *bolt.Tx) error {
 	b, err := tx.CreateBucketIfNotExists(meta)
 	if err != nil {
@@ -144,12 +229,26 @@ func (n *Node) restore(tx *bolt.Tx) error {
 	if err != nil {
 		return err
 	}
-	cs := pb.EnsureConfState(&pb.ConfState{Voters: n.voters})
-	base := &pb.Snapshot{Metadata: &pb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cs}, Data: number(0)}
-	h := &pb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)}
 	if b.Get([]byte("id")) == nil {
-		if k, _ := log.Cursor().First(); k != nil || b.Get([]byte("snapshot")) != nil || n.store.Generation() != 0 {
+		if k, _ := log.Cursor().First(); k != nil || b.Get([]byte("snapshot")) != nil {
 			return broken
+		}
+		var base *pb.Snapshot
+		var h *pb.HardState
+		if n.join && n.store.Generation() > 0 {
+			// Post-compaction archive-seeded join: wait for authenticated MsgSnap matching store.Generation().
+			base = &pb.Snapshot{Metadata: &pb.SnapshotMetadata{Index: proto.Uint64(0), Term: proto.Uint64(0)}, Data: number(0)}
+			h = &pb.HardState{Term: proto.Uint64(0), Commit: proto.Uint64(0)}
+		} else {
+			if !n.join && len(n.voters) != 3 && len(n.voters) != 5 {
+				return broken
+			}
+			if n.store.Generation() != 0 {
+				return broken
+			}
+			cs := pb.EnsureConfState(&pb.ConfState{Voters: n.voters})
+			base = &pb.Snapshot{Metadata: &pb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cs}, Data: number(0)}
+			h = &pb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)}
 		}
 		if err = b.Put([]byte("id"), number(n.id)); err != nil {
 			return err
@@ -160,16 +259,65 @@ func (n *Node) restore(tx *bolt.Tx) error {
 		if err = put(b, []byte("snapshot"), base); err != nil {
 			return err
 		}
+		if err = put(b, []byte("base"), base); err != nil {
+			return err
+		}
+		if len(n.peers) > 0 {
+			rawPeers, err := json.Marshal(n.peers)
+			if err != nil {
+				return err
+			}
+			if err = b.Put([]byte("peers"), rawPeers); err != nil {
+				return err
+			}
+		}
 	}
+	h := new(pb.HardState)
 	snap := new(pb.Snapshot)
-	if string(b.Get([]byte("id"))) != string(number(n.id)) || proto.Unmarshal(b.Get([]byte("hard")), h) != nil || proto.Unmarshal(b.Get([]byte("snapshot")), snap) != nil || !proto.Equal(cs, pb.EnsureConfState(snap.GetMetadata().GetConfState())) || len(snap.Data) != 8 || binary.BigEndian.Uint64(snap.Data) > n.store.Generation() {
+	if string(b.Get([]byte("id"))) != string(number(n.id)) || proto.Unmarshal(b.Get([]byte("hard")), h) != nil || proto.Unmarshal(b.Get([]byte("snapshot")), snap) != nil || len(snap.Data) != 8 {
 		return broken
 	}
+	if raw := b.Get([]byte("peers")); raw != nil {
+		var peers map[uint64]Voter
+		if json.Unmarshal(raw, &peers) != nil {
+			return broken
+		}
+		n.peers = peers
+		n.syncTransportPeers()
+	}
+	if raw := b.Get([]byte("admins")); raw != nil {
+		var admins [][32]byte
+		if json.Unmarshal(raw, &admins) != nil || validateAdmins(admins) != nil {
+			return broken
+		}
+		n.admins = admins
+	}
+	if snap.GetMetadata().GetIndex() == 0 {
+		// Uninitialized archive-seeded join waiting for authenticated MsgSnap.
+		if k, _ := log.Cursor().First(); k != nil || h.GetCommit() != 0 || h.GetTerm() != 0 {
+			return broken
+		}
+		n.applied = 0
+		return nil
+	}
+	snapCS := pb.EnsureConfState(snap.GetMetadata().GetConfState())
+	if !validVoterIDs(snapCS.Voters, 3, 6) || binary.BigEndian.Uint64(snap.Data) > n.store.Generation() {
+		return broken
+	}
+	sortedVoters := slices.Clone(snapCS.Voters)
+	slices.Sort(sortedVoters)
+	n.voters = sortedVoters
 	n.applied = snap.Metadata.GetIndex()
+
 	// The applied snapshot can be ahead of the retained log boundary.
-	// Legacy databases have the original bootstrap boundary at (1,1).
+	// Legacy databases without an explicit "base" key have the original bootstrap boundary at (1,1).
+	base := &pb.Snapshot{Metadata: &pb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: snapCS}, Data: number(0)}
 	if raw := b.Get([]byte("base")); raw != nil {
-		if proto.Unmarshal(raw, base) != nil || !proto.Equal(cs, pb.EnsureConfState(base.GetMetadata().GetConfState())) {
+		if proto.Unmarshal(raw, base) != nil {
+			return broken
+		}
+		baseCS := pb.EnsureConfState(base.GetMetadata().GetConfState())
+		if !validVoterIDs(baseCS.Voters, 3, 6) {
 			return broken
 		}
 	}
@@ -182,7 +330,7 @@ func (n *Node) restore(tx *bolt.Tx) error {
 	}
 	err = log.ForEach(func(k, v []byte) error {
 		e := new(pb.Entry)
-		if proto.Unmarshal(v, e) != nil || e.GetType() != pb.EntryNormal || e.GetIndex() != last+1 || !bytes.Equal(k, number(e.GetIndex())) || e.GetTerm() < term || e.GetTerm() > h.GetTerm() {
+		if proto.Unmarshal(v, e) != nil || (e.GetType() != pb.EntryNormal && e.GetType() != pb.EntryConfChange) || e.GetIndex() != last+1 || !bytes.Equal(k, number(e.GetIndex())) || e.GetTerm() < term || e.GetTerm() > h.GetTerm() {
 			return broken
 		}
 		last, term = e.GetIndex(), e.GetTerm()
@@ -196,7 +344,7 @@ func (n *Node) restore(tx *bolt.Tx) error {
 		return broken
 	}
 	if n.applied > base.Metadata.GetIndex() {
-		if _, err = n.mem.CreateSnapshot(n.applied, cs, snap.Data); err != nil {
+		if _, err = n.mem.CreateSnapshot(n.applied, snapCS, snap.Data); err != nil {
 			return err
 		}
 	}
@@ -208,28 +356,60 @@ func (n *Node) restore(tx *bolt.Tx) error {
 		}
 		es, err := n.mem.Entries(n.applied+1, n.applied+2, ^uint64(0))
 		var cmd command
-		if err != nil || len(es) != 1 || json.Unmarshal(es[0].Data, &cmd) != nil || cmd.Mutation.Expected != gen || cmd.Floor != 0 || cmd.HasMappings || len(cmd.Admins) > 0 {
+		if err != nil || len(es) != 1 || es[0].GetType() != pb.EntryNormal || json.Unmarshal(es[0].Data, &cmd) != nil || cmd.Mutation.Expected != gen || cmd.Floor != 0 || cmd.HasMappings || len(cmd.Admins) > 0 {
 			return broken
 		}
-	}
-	if raw := b.Get([]byte("admins")); raw != nil {
-		var admins [][32]byte
-		if json.Unmarshal(raw, &admins) != nil || validateAdmins(admins) != nil {
-			return broken
-		}
-		n.admins = admins
 	}
 	return n.mem.SetHardState(h)
 }
-func (n *Node) persist(rd raft.Ready) error {
-	if !raft.IsEmptySnap(rd.Snapshot) {
+
+func (n *Node) validateSnapshot(snap *pb.Snapshot) error {
+	if raft.IsEmptySnap(snap) {
 		return broken
 	}
-	if len(rd.Entries) == 0 && raft.IsEmptyHardState(rd.HardState) {
+	md := snap.GetMetadata()
+	if md == nil || md.GetIndex() == 0 || md.GetTerm() == 0 || len(snap.Data) != 8 {
+		return broken
+	}
+	cs := pb.EnsureConfState(md.GetConfState())
+	if !validVoterIDs(cs.Voters, 3, 6) || !slices.Contains(cs.Voters, n.id) {
+		return broken
+	}
+	// Never install unverified remote state: snapshot generation MUST match the
+	// locally verified bbolt directory.db archive generation.
+	if binary.BigEndian.Uint64(snap.Data) != n.store.Generation() {
+		return broken
+	}
+	return nil
+}
+
+func (n *Node) persist(rd raft.Ready) error {
+	hasSnap := !raft.IsEmptySnap(rd.Snapshot)
+	if hasSnap {
+		if err := n.validateSnapshot(rd.Snapshot); err != nil {
+			return err
+		}
+	}
+	if !hasSnap && len(rd.Entries) == 0 && raft.IsEmptyHardState(rd.HardState) {
 		return nil
 	}
 	return n.db.Update(func(tx *bolt.Tx) error {
 		log := tx.Bucket(wal)
+		if hasSnap {
+			b := tx.Bucket(meta)
+			if err := put(b, []byte("snapshot"), rd.Snapshot); err != nil {
+				return err
+			}
+			if err := put(b, []byte("base"), rd.Snapshot); err != nil {
+				return err
+			}
+			c := log.Cursor()
+			for k, _ := c.First(); k != nil; k, _ = c.First() {
+				if err := c.Delete(); err != nil {
+					return err
+				}
+			}
+		}
 		if len(rd.Entries) > 0 {
 			c := log.Cursor()
 			for k, _ := c.Last(); k != nil && binary.BigEndian.Uint64(k) >= rd.Entries[0].GetIndex(); k, _ = c.Last() {
@@ -268,8 +448,12 @@ func (n *Node) proposeFloor() {
 		n.floorTerm = term
 	}
 	floor := n.applied
-	for _, id := range n.voters {
-		floor = min(floor, status.Progress[id].Match)
+	for _, id := range n.Voters() {
+		pr, ok := status.Progress[id]
+		if !ok {
+			return
+		}
+		floor = min(floor, pr.Match)
 	}
 	first, _ := n.mem.FirstIndex()
 	if floor < first-1+compactTail+compactBatch {
@@ -376,9 +560,47 @@ func (n *Node) finish(id string, err error) {
 		ch.(chan error) <- err
 	}
 }
+
+// Voters returns a sorted copy of the current active Raft voter IDs.
+func (n *Node) Voters() []uint64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return slices.Clone(n.voters)
+}
+
+type confContext struct {
+	ID   string   `json:"id,omitempty"`
+	Host string   `json:"host,omitempty"`
+	Pin  [32]byte `json:"pin,omitempty"`
+}
+
+func (n *Node) persistPeers() error {
+	n.mu.RLock()
+	raw, err := json.Marshal(n.peers)
+	n.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	return n.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(meta).Put([]byte("peers"), raw)
+	})
+}
+
 func (n *Node) ready(rd raft.Ready) error {
 	if err := n.persist(rd); err != nil {
 		return err
+	}
+	if !raft.IsEmptySnap(rd.Snapshot) {
+		if err := n.mem.ApplySnapshot(rd.Snapshot); err != nil {
+			return err
+		}
+		n.applied = rd.Snapshot.GetMetadata().GetIndex()
+		cs := pb.EnsureConfState(rd.Snapshot.GetMetadata().GetConfState())
+		sorted := slices.Clone(cs.Voters)
+		slices.Sort(sorted)
+		n.mu.Lock()
+		n.voters = sorted
+		n.mu.Unlock()
 	}
 	if err := n.mem.Append(rd.Entries); err != nil {
 		return err
@@ -391,61 +613,157 @@ func (n *Node) ready(rd raft.Ready) error {
 		n.link.Send(m.GetTo(), data)
 	}
 	for _, e := range rd.CommittedEntries {
-		if e.GetType() != pb.EntryNormal || e.GetIndex() != n.applied+1 {
+		if e.GetIndex() != n.applied+1 {
 			return broken
 		}
-		var cmd command
-		var rejected error
-		if len(e.Data) > 0 && json.Unmarshal(e.Data, &cmd) != nil {
-			return broken
-		}
-		if len(e.Data) > 0 {
-			switch {
-			case cmd.Floor != 0:
-			case cmd.HasMappings:
-				rejected = n.store.SetMappings(cmd.Mappings, cmd.MappingsAt)
-			case len(cmd.Admins) > 0:
-				if err := validateAdmins(cmd.Admins); err != nil {
-					rejected = err
-				} else {
-					rawAdmins, err := json.Marshal(cmd.Admins)
+		switch e.GetType() {
+		case pb.EntryNormal:
+			var cmd command
+			var rejected error
+			if len(e.Data) > 0 && json.Unmarshal(e.Data, &cmd) != nil {
+				return broken
+			}
+			if len(e.Data) > 0 {
+				switch {
+				case cmd.Floor != 0:
+				case cmd.HasMappings:
+					rejected = n.store.SetMappings(cmd.Mappings, cmd.MappingsAt)
+				case len(cmd.Admins) > 0:
+					if err := validateAdmins(cmd.Admins); err != nil {
+						rejected = err
+					} else {
+						rawAdmins, err := json.Marshal(cmd.Admins)
+						if err != nil {
+							return err
+						}
+						if err := n.db.Update(func(tx *bolt.Tx) error {
+							return tx.Bucket(meta).Put([]byte("admins"), rawAdmins)
+						}); err != nil {
+							return err
+						}
+						copied := slices.Clone(cmd.Admins)
+						n.mu.Lock()
+						n.admins = copied
+						handler := n.onAdmins
+						n.mu.Unlock()
+						if handler != nil {
+							handler(slices.Clone(copied))
+						}
+					}
+				default:
+					var err error
+					rejected, err = n.store.Apply(cmd.Mutation)
 					if err != nil {
 						return err
 					}
-					if err := n.db.Update(func(tx *bolt.Tx) error {
-						return tx.Bucket(meta).Put([]byte("admins"), rawAdmins)
-					}); err != nil {
-						return err
-					}
-					copied := slices.Clone(cmd.Admins)
-					n.mu.Lock()
-					n.admins = copied
-					handler := n.onAdmins
-					n.mu.Unlock()
-					if handler != nil {
-						handler(slices.Clone(copied))
+				}
+			}
+			n.applied = e.GetIndex()
+			snap, err := n.mem.CreateSnapshot(n.applied, &pb.ConfState{Voters: n.Voters()}, number(n.store.Generation()))
+			if err != nil {
+				return err
+			}
+			if err = n.snapshot(snap, cmd.Floor); err != nil {
+				return err
+			}
+			if cmd.Floor != 0 && cmd.Floor >= n.floorTarget {
+				n.floorTarget = 0
+			}
+			n.finish(cmd.ID, rejected)
+		case pb.EntryConfChange:
+			var cc pb.ConfChange
+			if err := proto.Unmarshal(e.Data, &cc); err != nil {
+				return broken
+			}
+			var cctx confContext
+			if len(cc.Context) > 0 && json.Unmarshal(cc.Context, &cctx) != nil {
+				return broken
+			}
+			var rejected error
+			appliedChange := false
+			nodeID := cc.GetNodeId()
+			switch cc.GetType() {
+			case pb.ConfChangeAddNode:
+				n.mu.RLock()
+				dupID := slices.Contains(n.voters, nodeID)
+				tooMany := len(n.voters) >= 6
+				dupPin := false
+				if cctx.Pin != ([32]byte{}) {
+					for otherID, v := range n.peers {
+						if otherID != nodeID && v.Pin == cctx.Pin {
+							dupPin = true
+							break
+						}
 					}
 				}
+				n.mu.RUnlock()
+				if nodeID == 0 || dupID || tooMany || dupPin || (cctx.Host != "" && validatePeerAddr(cctx.Host) != nil) {
+					rejected = broken
+				} else {
+					if pm, ok := n.link.(PeerManager); ok && cctx.Host != "" && cctx.Pin != ([32]byte{}) {
+						if err := pm.UpsertPeer(nodeID, cctx.Host, cctx.Pin); err != nil {
+							rejected = err
+						}
+					}
+					if rejected == nil {
+						cs := n.r.ApplyConfChange(&cc)
+						sorted := slices.Clone(cs.Voters)
+						slices.Sort(sorted)
+						n.mu.Lock()
+						n.voters = sorted
+						if cctx.Host != "" || cctx.Pin != ([32]byte{}) {
+							if n.peers == nil {
+								n.peers = map[uint64]Voter{}
+							}
+							n.peers[nodeID] = Voter{ID: nodeID, Host: cctx.Host, Pin: cctx.Pin}
+						}
+						n.mu.Unlock()
+						appliedChange = true
+					}
+				}
+			case pb.ConfChangeRemoveNode:
+				n.mu.RLock()
+				present := slices.Contains(n.voters, nodeID)
+				tooFew := len(n.voters) <= 3
+				n.mu.RUnlock()
+				if nodeID == 0 || !present || tooFew {
+					rejected = broken
+				} else {
+					cs := n.r.ApplyConfChange(&cc)
+					sorted := slices.Clone(cs.Voters)
+					slices.Sort(sorted)
+					n.mu.Lock()
+					n.voters = sorted
+					delete(n.peers, nodeID)
+					n.mu.Unlock()
+					if pm, ok := n.link.(PeerManager); ok {
+						pm.RemovePeer(nodeID)
+					}
+					appliedChange = true
+				}
 			default:
-				var err error
-				rejected, err = n.store.Apply(cmd.Mutation)
-				if err != nil {
+				rejected = broken
+			}
+			if !appliedChange {
+				n.r.ApplyConfChange(&pb.ConfChange{})
+			}
+			n.applied = e.GetIndex()
+			snap, err := n.mem.CreateSnapshot(n.applied, &pb.ConfState{Voters: n.Voters()}, number(n.store.Generation()))
+			if err != nil {
+				return err
+			}
+			if err = n.snapshot(snap, 0); err != nil {
+				return err
+			}
+			if appliedChange {
+				if err := n.persistPeers(); err != nil {
 					return err
 				}
 			}
+			n.finish(cctx.ID, rejected)
+		default:
+			return broken
 		}
-		n.applied = e.GetIndex()
-		snap, err := n.mem.CreateSnapshot(n.applied, &pb.ConfState{Voters: n.voters}, number(n.store.Generation()))
-		if err != nil {
-			return err
-		}
-		if err = n.snapshot(snap, cmd.Floor); err != nil {
-			return err
-		}
-		if cmd.Floor != 0 && cmd.Floor >= n.floorTarget {
-			n.floorTarget = 0
-		}
-		n.finish(cmd.ID, rejected)
 	}
 	n.reads = append(n.reads, rd.ReadStates...)
 	if len(n.reads) > 0 {
@@ -499,9 +817,20 @@ func (n *Node) Close() error {
 }
 func (n *Node) Leader() uint64 { return n.r.Status().Lead }
 func (n *Node) Receive(ctx context.Context, from uint64, data []byte) error {
-	m := new(pb.Message)
-	if !slices.Contains(n.voters, from) || from == n.id || proto.Unmarshal(data, m) != nil || m.GetTo() != n.id || m.GetFrom() != from || raft.IsLocalMsg(m.GetType()) || m.GetType() == pb.MsgSnap {
+	if from == n.id {
 		return broken
+	}
+	n.mu.RLock()
+	allowed := slices.Contains(n.voters, from)
+	n.mu.RUnlock()
+	m := new(pb.Message)
+	if !allowed || proto.Unmarshal(data, m) != nil || m.GetTo() != n.id || m.GetFrom() != from || raft.IsLocalMsg(m.GetType()) {
+		return broken
+	}
+	if m.GetType() == pb.MsgSnap {
+		if err := n.validateSnapshot(m.GetSnapshot()); err != nil {
+			return err
+		}
 	}
 	return n.r.Step(ctx, m)
 }
@@ -557,4 +886,72 @@ func (n *Node) SubmitAdmins(ctx context.Context, admins [][32]byte) error {
 }
 func (n *Node) Barrier(ctx context.Context) error {
 	return n.wait(ctx, func(id string) error { return n.r.ReadIndex(ctx, []byte(id)) })
+}
+
+// AddVoter proposes a single-step Raft ConfChange adding a voter to the cluster
+// (enforcing 3..6 overlapping-majority safety, unique IDs, and unique SPKI pins).
+func (n *Node) AddVoter(ctx context.Context, v Voter) error {
+	if v.ID == 0 {
+		return broken
+	}
+	if _, isHTTPS := n.link.(*HTTPS); isHTTPS {
+		if v.Pin == ([32]byte{}) || validatePeerAddr(v.Host) != nil {
+			return broken
+		}
+	} else if v.Host != "" && validatePeerAddr(v.Host) != nil {
+		return broken
+	}
+	n.mu.RLock()
+	tooMany := len(n.voters) >= 6
+	dupID := slices.Contains(n.voters, v.ID)
+	dupPin := false
+	if v.Pin != ([32]byte{}) {
+		for otherID, existing := range n.peers {
+			if otherID != v.ID && existing.Pin == v.Pin {
+				dupPin = true
+				break
+			}
+		}
+	}
+	n.mu.RUnlock()
+	if tooMany || dupID || dupPin {
+		return broken
+	}
+	return n.wait(ctx, func(id string) error {
+		rawCtx, err := json.Marshal(confContext{ID: id, Host: v.Host, Pin: v.Pin})
+		if err != nil {
+			return err
+		}
+		return n.r.ProposeConfChange(ctx, &pb.ConfChange{
+			Type:    pb.ConfChangeAddNode.Enum(),
+			NodeId:  proto.Uint64(v.ID),
+			Context: rawCtx,
+		})
+	})
+}
+
+// RemoveVoter proposes a single-step Raft ConfChange removing an existing voter
+// while enforcing a minimum cluster size of 3 voters.
+func (n *Node) RemoveVoter(ctx context.Context, target uint64) error {
+	if target == 0 {
+		return broken
+	}
+	n.mu.RLock()
+	tooFew := len(n.voters) <= 3
+	present := slices.Contains(n.voters, target)
+	n.mu.RUnlock()
+	if tooFew || !present {
+		return broken
+	}
+	return n.wait(ctx, func(id string) error {
+		rawCtx, err := json.Marshal(confContext{ID: id})
+		if err != nil {
+			return err
+		}
+		return n.r.ProposeConfChange(ctx, &pb.ConfChange{
+			Type:    pb.ConfChangeRemoveNode.Enum(),
+			NodeId:  proto.Uint64(target),
+			Context: rawCtx,
+		})
+	})
 }

@@ -944,7 +944,445 @@ func TestDynamicViewersMappingsAndAdminRotation(t *testing.T) {
 			if resp.StatusCode != 204 {
 				t.Fatalf("rotated admin2 POST /v3/mappings on follower returned %d, want 204", resp.StatusCode)
 			}
+			if mode == 1 {
+				rVoters, err := admin2Follower.Post(baseURL+"/v3/voters", "application/json", strings.NewReader(`{"action":"remove","id":1}`))
+				check(t, err)
+				rVoters.Body.Close()
+				if rVoters.StatusCode != 400 {
+					t.Fatalf("Mode 1 POST /v3/voters returned %d, want 400", rVoters.StatusCode)
+				}
+			}
 			_ = followerAPI
 		})
+	}
+}
+
+func TestMode2VoterReplacementAfterCompactionAndRestart(t *testing.T) {
+	f := setup(t, 2)
+	dir := t.TempDir()
+
+	adminCert, adminSPKI := cert(t)
+	readerCert, _ := certForSeed(t, f.n.Nodes[0].TLS)
+	serverCert, _ := cert(t)
+
+	allIDs := []uint64{1, 2, 3, 4}
+	raftCerts := map[uint64]tls.Certificate{}
+	raftPins := map[uint64][32]byte{}
+	raftHosts := map[uint64]string{}
+	raftRoots := x509.NewCertPool()
+	for _, id := range allIDs {
+		raftCerts[id], raftPins[id] = cert(t)
+		raftRoots.AddCert(raftCerts[id].Leaf)
+		raftHosts[id] = fmt.Sprintf("directory.example:%d", 9400+id)
+	}
+	apiRoots := x509.NewCertPool()
+	apiRoots.AddCert(serverCert.Leaf)
+	apiRoots.AddCert(adminCert.Leaf)
+	apiRoots.AddCert(readerCert.Leaf)
+
+	var pipeMu sync.RWMutex
+	raftPipes := map[string]*pipes{}
+	dialRaft := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		pipeMu.RLock()
+		p := raftPipes[addr]
+		pipeMu.RUnlock()
+		if p == nil {
+			return nil, errors.New("peer offline")
+		}
+		return p.dial(ctx, network, addr)
+	}
+
+	type runningVoter struct {
+		store   *state.Store
+		node    *consensus.Node
+		link    *consensus.HTTPS
+		raftSrv *http.Server
+		api     *snapshot.API
+		apiPipe *pipes
+		apiSrv  *http.Server
+		raftDir string
+		dbPath  string
+	}
+	running := map[uint64]*runningVoter{}
+
+	startVoter := func(id uint64, voterIDs []uint64, join bool, peerIDs []uint64) {
+		vDir := filepath.Join(dir, fmt.Sprintf("voter-%d", id))
+		check(t, os.MkdirAll(vDir, 0700))
+		dbPath := filepath.Join(vDir, "directory.db")
+		raftPath := filepath.Join(vDir, "raft.db")
+
+		st, err := state.Open(dbPath, f.pin, f.key)
+		check(t, err)
+
+		hosts := map[uint64]string{}
+		pins := map[uint64][32]byte{}
+		for _, pid := range peerIDs {
+			hosts[pid] = raftHosts[pid]
+			pins[pid] = raftPins[pid]
+		}
+		rcfg := consensus.TLS(raftCerts[id], raftRoots)
+		link := &consensus.HTTPS{
+			ID:          id,
+			Hosts:       hosts,
+			Pins:        pins,
+			Config:      rcfg.Clone(),
+			DialContext: dialRaft,
+		}
+		var n *consensus.Node
+		if join {
+			n, err = consensus.StartJoin(raftPath, id, voterIDs, st, link)
+		} else {
+			n, err = consensus.Start(raftPath, id, voterIDs, st, link)
+		}
+		check(t, err)
+		link.Node = n
+
+		rp := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+		pipeMu.Lock()
+		raftPipes[raftHosts[id]] = rp
+		pipeMu.Unlock()
+		rsrv := &http.Server{Handler: link, TLSConfig: rcfg.Clone()}
+		go rsrv.ServeTLS(rp, "", "")
+
+		api := &snapshot.API{
+			Mode:   2,
+			RaftID: id,
+			Leader: n.Leader,
+			Store:  st,
+			Writer: n,
+			Admins: map[[32]byte]bool{adminSPKI: true},
+		}
+		n.SetAdminHandler(func(admins [][32]byte) { _ = api.SetAdmins(admins) })
+		ap := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+		asrv := &http.Server{Handler: api, TLSConfig: consensus.TLS(serverCert, apiRoots)}
+		go asrv.ServeTLS(ap, "", "")
+
+		running[id] = &runningVoter{
+			store: st, node: n, link: link, raftSrv: rsrv,
+			api: api, apiPipe: ap, apiSrv: asrv, raftDir: vDir, dbPath: dbPath,
+		}
+	}
+
+	stopVoter := func(id uint64) {
+		rv, ok := running[id]
+		if !ok {
+			return
+		}
+		pipeMu.Lock()
+		delete(raftPipes, raftHosts[id])
+		pipeMu.Unlock()
+		_ = rv.apiSrv.Close()
+		_ = rv.apiPipe.Close()
+		_ = rv.raftSrv.Close()
+		check(t, rv.node.Close())
+		check(t, rv.store.Close())
+		delete(running, id)
+	}
+	defer func() {
+		for id := range running {
+			stopVoter(id)
+		}
+	}()
+
+	// 1. Start initial 3-voter cluster {1, 2, 3}.
+	initIDs := []uint64{1, 2, 3}
+	for _, id := range initIDs {
+		startVoter(id, initIDs, false, initIDs)
+	}
+	eventually(t, func() bool {
+		l := running[1].node.Leader()
+		return l != 0 && running[2].node.Leader() == l && running[3].node.Leader() == l
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// Commit 30 generations so Raft WAL compacts past index 1 on all 3 voters.
+	for range 30 {
+		l := running[1].node.Leader()
+		if l == 0 {
+			l = 1
+		}
+		check(t, running[l].node.Submit(ctx, f.mutation(t)))
+	}
+	eventually(t, func() bool {
+		for _, id := range initIDs {
+			if running[id].store.Generation() != 30 {
+				return false
+			}
+			c, err := running[id].node.WALCount()
+			if err != nil || c > 24 {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Pick a non-leader voter (or stop voter 3 and wait for leader among {1,2}).
+	stopVoter(3)
+	eventually(t, func() bool {
+		l := running[1].node.Leader()
+		return (l == 1 || l == 2) && running[2].node.Leader() == l
+	})
+	leaderID := running[1].node.Leader()
+
+	// 2. Take a hot Store.Backup from healthy leader, verify with Store.VerifyArchive(), and seed voter 4.
+	v4Dir := filepath.Join(dir, "voter-4")
+	check(t, os.MkdirAll(v4Dir, 0700))
+	v4DB := filepath.Join(v4Dir, "directory.db")
+	check(t, running[leaderID].store.Backup(v4DB))
+
+	// Verify backup independently via Store.Open + VerifyArchive before starting voter 4.
+	verifyStore, err := state.Open(v4DB, f.pin, f.key)
+	check(t, err)
+	check(t, verifyStore.VerifyArchive())
+	if verifyStore.Generation() != 30 {
+		t.Fatalf("backup generation %d != 30", verifyStore.Generation())
+	}
+	check(t, verifyStore.Close())
+
+	// Known-bad control: corrupted backup copy must fail Open/VerifyArchive.
+	badBackup := filepath.Join(t.TempDir(), "corrupt.db")
+	check(t, running[leaderID].store.Backup(badBackup))
+	badBytes, err := os.ReadFile(badBackup)
+	check(t, err)
+	badBytes[len(badBytes)/2] ^= 0xff
+	check(t, os.WriteFile(badBackup, badBytes, 0600))
+	if bs, err := state.Open(badBackup, f.pin, f.key); err == nil {
+		errV := bs.VerifyArchive()
+		bs.Close()
+		if errV == nil {
+			t.Fatal("corrupted backup passed Open and VerifyArchive")
+		}
+	}
+
+	// Start replacement voter 4 via StartJoin with seeded directory.db.
+	startVoter(4, initIDs, true, allIDs)
+
+	makeAPIClient := func(c tls.Certificate, pipe *pipes) *http.Client {
+		hc := &http.Client{
+			Transport: &http.Transport{
+				DialContext:       pipe.dial,
+				TLSClientConfig:   consensus.TLS(c, apiRoots),
+				ForceAttemptHTTP2: true,
+			},
+			Timeout: 10 * time.Second,
+		}
+		t.Cleanup(hc.CloseIdleConnections)
+		return hc
+	}
+	adminClient := makeAPIClient(adminCert, running[leaderID].apiPipe)
+	viewerClient := makeAPIClient(readerCert, running[leaderID].apiPipe)
+
+	// Known-bad controls on POST /v3/voters:
+	// - Non-admin viewer -> HTTP 403
+	resp, err := viewerClient.Post("https://directory.example/v3/voters", "application/json", strings.NewReader(`{"action":"remove","id":3}`))
+	check(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("non-admin POST /v3/voters returned %d, want 403", resp.StatusCode)
+	}
+	// - Removing below 3 voters -> HTTP 409
+	resp, err = adminClient.Post("https://directory.example/v3/voters", "application/json", strings.NewReader(`{"action":"remove","id":3}`))
+	check(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("sub-quorum remove returned %d, want 409", resp.StatusCode)
+	}
+	// - Duplicate voter ID or duplicate SPKI pin -> HTTP 409
+	pin1 := raftPins[1]
+	pin4 := raftPins[4]
+	dupIDBody, _ := json.Marshal(map[string]any{"action": "add", "id": 1, "host": raftHosts[4], "pin": hex.EncodeToString(pin4[:])})
+	resp, err = adminClient.Post("https://directory.example/v3/voters", "application/json", bytes.NewReader(dupIDBody))
+	check(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("duplicate ID add returned %d, want 409", resp.StatusCode)
+	}
+	dupPinBody, _ := json.Marshal(map[string]any{"action": "add", "id": 4, "host": raftHosts[4], "pin": hex.EncodeToString(pin1[:])})
+	resp, err = adminClient.Post("https://directory.example/v3/voters", "application/json", bytes.NewReader(dupPinBody))
+	check(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("duplicate SPKI add returned %d, want 409", resp.StatusCode)
+	}
+
+	// 3. Add replacement voter 4 via POST /v3/voters (3 -> 4).
+	addBody, _ := json.Marshal(map[string]any{
+		"action": "add",
+		"id":     4,
+		"host":   raftHosts[4],
+		"pin":    hex.EncodeToString(pin4[:]),
+	})
+	resp, err = adminClient.Post("https://directory.example/v3/voters", "application/json", bytes.NewReader(addBody))
+	check(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("POST /v3/voters add 4 returned %d, want 204", resp.StatusCode)
+	}
+
+	// Wait for voter 4 to install authenticated MsgSnap, join {1,2,3,4}, and pass Barrier().
+	eventually(t, func() bool {
+		return slices.Equal(running[4].node.Voters(), []uint64{1, 2, 3, 4})
+	})
+	check(t, running[4].node.Barrier(ctx))
+	if running[4].store.Generation() != 30 {
+		t.Fatalf("voter 4 generation %d != 30 after join", running[4].store.Generation())
+	}
+
+	// 4. Remove failed voter 3 via POST /v3/voters (4 -> 3).
+	resp, err = adminClient.Post("https://directory.example/v3/voters", "application/json", strings.NewReader(`{"action":"remove","id":3}`))
+	check(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("POST /v3/voters remove 3 returned %d, want 204", resp.StatusCode)
+	}
+
+	activeIDs := []uint64{1, 2, 4}
+	eventually(t, func() bool {
+		for _, id := range activeIDs {
+			if !slices.Equal(running[id].node.Voters(), activeIDs) {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Known-bad control: removed voter 3 attempting to send /raft traffic is rejected with HTTP 403!
+	voter3Client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       dialRaft,
+			TLSClientConfig:   consensus.TLS(raftCerts[3], raftRoots),
+			ForceAttemptHTTP2: true,
+		},
+		Timeout: 3 * time.Second,
+	}
+	defer voter3Client.CloseIdleConnections()
+	req3, err := http.NewRequest("POST", "https://"+raftHosts[leaderID]+"/raft", bytes.NewReader([]byte("x")))
+	check(t, err)
+	req3.Header.Set("Raft-From", "3")
+	resp3, err := voter3Client.Do(req3)
+	check(t, err)
+	resp3.Body.Close()
+	if resp3.StatusCode != 403 {
+		t.Fatalf("removed voter 3 /raft request returned %d, want 403", resp3.StatusCode)
+	}
+	if err := running[leaderID].node.Receive(ctx, 3, []byte("x")); err == nil {
+		t.Fatal("leader Node.Receive accepted message from removed voter 3")
+	}
+
+	// 5. Commit new generations on {1, 2, 4} and verify Barrier() on all 3 active voters.
+	check(t, running[leaderID].node.Submit(ctx, f.mutation(t)))
+	check(t, running[leaderID].node.Submit(ctx, f.mutation(t)))
+	for _, id := range activeIDs {
+		check(t, running[id].node.Barrier(ctx))
+		if running[id].store.Generation() != 32 {
+			t.Fatalf("voter %d generation %d != 32 before restart", id, running[id].store.Generation())
+		}
+	}
+
+	// 6. Full restart of ALL 3 remaining voters {1, 2, 4} (persisted ConfState & peers recover cleanly).
+	for _, id := range activeIDs {
+		stopVoter(id)
+	}
+	for _, id := range activeIDs {
+		// Start with initial peer IDs to verify persisted raft.db ConfState & peers take precedence!
+		startVoter(id, activeIDs, false, activeIDs)
+	}
+	eventually(t, func() bool {
+		l := running[1].node.Leader()
+		return l != 0 && running[2].node.Leader() == l && running[4].node.Leader() == l
+	})
+	leaderAfter := running[1].node.Leader()
+	check(t, running[leaderAfter].node.Submit(ctx, f.mutation(t)))
+	for _, id := range activeIDs {
+		check(t, running[id].node.Barrier(ctx))
+		if running[id].store.Generation() != 33 || !slices.Equal(running[id].node.Voters(), activeIDs) {
+			t.Fatalf("voter %d post-restart state mismatch: gen=%d voters=%v", id, running[id].store.Generation(), running[id].node.Voters())
+		}
+	}
+}
+
+func TestMode2VoterReplacementUncompacted(t *testing.T) {
+	f := setup(t, 2)
+	dir := t.TempDir()
+	var bus consensus.Memory
+
+	stores := map[uint64]*state.Store{}
+	nodes := map[uint64]*consensus.Node{}
+	start := func(id uint64, voters []uint64, join bool) {
+		base := filepath.Join(dir, fmt.Sprintf("u-%d", id))
+		s, err := state.Open(base+"-state", f.pin, f.key)
+		check(t, err)
+		var n *consensus.Node
+		if join {
+			n, err = consensus.StartJoin(base+"-raft", id, voters, s, bus.Link(id))
+		} else {
+			n, err = consensus.Start(base+"-raft", id, voters, s, bus.Link(id))
+		}
+		check(t, err)
+		stores[id], nodes[id] = s, n
+		bus.Attach(id, n)
+	}
+	stop := func(id uint64) {
+		bus.Attach(id, nil)
+		check(t, nodes[id].Close())
+		check(t, stores[id].Close())
+		delete(nodes, id)
+		delete(stores, id)
+	}
+	defer func() {
+		for id := range nodes {
+			stop(id)
+		}
+	}()
+
+	initVoters := []uint64{1, 2, 3}
+	for _, id := range initVoters {
+		start(id, initVoters, false)
+	}
+	eventually(t, func() bool {
+		l := nodes[1].Leader()
+		return l != 0 && nodes[2].Leader() == l && nodes[3].Leader() == l
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Commit 3 generations (WAL remains uncompacted, retaining index 1).
+	for range 3 {
+		check(t, nodes[nodes[1].Leader()].Submit(ctx, f.mutation(t)))
+	}
+	for _, id := range initVoters {
+		check(t, nodes[id].Barrier(ctx))
+	}
+
+	// Start voter 4 from an EMPTY directory.db and add it via AddVoter -> catches up via pure log replay!
+	start(4, initVoters, true)
+	check(t, nodes[nodes[1].Leader()].AddVoter(ctx, consensus.Voter{ID: 4}))
+	eventually(t, func() bool {
+		return stores[4].Generation() == 3 && slices.Equal(nodes[4].Voters(), []uint64{1, 2, 3, 4})
+	})
+	check(t, nodes[4].Barrier(ctx))
+
+	// Remove voter 3 (4 -> 3) and commit generation 4 on {1, 2, 4}.
+	leader := nodes[1].Leader()
+	if leader == 3 {
+		stop(3)
+		eventually(t, func() bool {
+			l := nodes[1].Leader()
+			return (l == 1 || l == 2 || l == 4) && nodes[2].Leader() == l && nodes[4].Leader() == l
+		})
+		leader = nodes[1].Leader()
+	}
+	check(t, nodes[leader].RemoveVoter(ctx, 3))
+	if _, alive := nodes[3]; alive {
+		stop(3)
+	}
+	check(t, nodes[leader].Submit(ctx, f.mutation(t)))
+	for _, id := range []uint64{1, 2, 4} {
+		check(t, nodes[id].Barrier(ctx))
+		if stores[id].Generation() != 4 || !slices.Equal(nodes[id].Voters(), []uint64{1, 2, 4}) {
+			t.Fatalf("voter %d mismatch after uncompacted replacement: gen=%d voters=%v", id, stores[id].Generation(), nodes[id].Voters())
+		}
 	}
 }
