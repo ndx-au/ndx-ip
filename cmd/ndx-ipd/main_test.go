@@ -68,14 +68,20 @@ func TestBootstrap(t *testing.T) {
 	if _, _, err := b.authorize(); err != nil {
 		t.Fatal(err)
 	}
+	// Empty bootstrap.Viewers is permitted because active viewers are derived dynamically from IPNodeRecords.
+	noStaticViewers := b
+	noStaticViewers.Viewers = nil
+	if _, _, err := noStaticViewers.authorize(); err != nil {
+		t.Fatalf("empty bootstrap.Viewers rejected: %v", err)
+	}
 	for name, change := range map[string]func(*bootstrap){
 		"missing seed":     func(x *bootstrap) { x.DirectorySeed = nil },
 		"wrong signer":     func(x *bootstrap) { x.DirectorySeed = make([]byte, 32) },
 		"missing admins":   func(x *bootstrap) { x.Admins = nil },
 		"duplicate admins": func(x *bootstrap) { x.Admins = []string{a, strings.ToUpper(a)} },
 		"zero admin":       func(x *bootstrap) { x.Admins = []string{strings.Repeat("0", 64)} },
-		"missing viewers":  func(x *bootstrap) { x.Viewers = nil },
 		"invalid viewer":   func(x *bootstrap) { x.Viewers = map[string]string{v: "invalid"} },
+		"zero viewer spki": func(x *bootstrap) { x.Viewers = map[string]string{strings.Repeat("0", 64): identity.DeviceID{1}.String()} },
 		"missing voters":   func(x *bootstrap) { x.Pin.OnlineMode = 2 },
 		"duplicate voters": func(x *bootstrap) { x.Pin.OnlineMode = 2; x.Voters = map[uint64]string{1: a, 2: v, 3: a} },
 	} {

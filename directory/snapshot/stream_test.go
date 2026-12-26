@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -20,11 +21,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ndx-au/ndx-ip/core/crypto"
 	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/directory/consensus"
 	"github.com/ndx-au/ndx-ip/directory/snapshot"
@@ -546,5 +550,401 @@ func TestDirectoryReloadAndDiagnostics(t *testing.T) {
 		if resp.Header.Get("Cache-Control") != "no-store" || len(data) != 7 || data["generation"] != 1 || data["mode"] != 1 || data["admin_count"] != 1 || data["cert_not_after_unix"] != tmpl.NotAfter.Unix() {
 			t.Fatal(data)
 		}
+	}
+}
+
+func certForSeed(t *testing.T, seed []byte) (tls.Certificate, [32]byte) {
+	t.Helper()
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		DNSNames:     []string{"directory.example"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(nil, tmpl, tmpl, pub, priv)
+	check(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	check(t, err)
+	return tls.Certificate{Certificate: [][]byte{der}, Leaf: leaf, PrivateKey: priv}, sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+}
+
+func TestDynamicViewersMappingsAndAdminRotation(t *testing.T) {
+	for _, mode := range []w.Mode{1, 2} {
+		t.Run(fmt.Sprintf("mode-%d", mode), func(t *testing.T) {
+			f := setup(t, mode)
+			relayID := w.ID{0x91}
+
+			// Helper to sign records with Relay configured in manifest so PeerView.Handles are permitted.
+			mutateWithRelay := func() state.Mutation {
+				m := f.mutation(t)
+				rootKey, err := crypto.FromSeed(4, f.n.Seed)
+				check(t, err)
+				manifest := parse(t, m.Records[1])
+				mf := manifest.Body.Fields.(w.NetworkManifest)
+				mf.Relays = w.IDs{relayID}
+				manifest.Body.Fields = mf
+				manifest, err = rootKey.Sign(manifest.Body)
+				check(t, err)
+				m.Records[1], err = manifest.Marshal()
+				check(t, err)
+				return m
+			}
+
+			// Build TLS identities: admin1, admin2, outsider, enrolled reader, and late-enrolled device.
+			serverCert, _ := cert(t)
+			admin1Cert, admin1SPKI := cert(t)
+			admin2Cert, admin2SPKI := cert(t)
+			outsiderCert, _ := cert(t)
+			readerCert, _ := certForSeed(t, f.n.Nodes[0].TLS)
+
+			roots := x509.NewCertPool()
+			for _, c := range []tls.Certificate{serverCert, admin1Cert, admin2Cert, outsiderCert, readerCert} {
+				roots.AddCert(c.Leaf)
+			}
+
+			// Enroll a new device AFTER startup (so initially absent from Store).
+			// Prepare its cert pool entry upfront by enrolling on a scratch step after gen 1.
+			var leaderAPI, followerAPI *snapshot.API
+			var leaderPipe, followerPipe *pipes
+			var barrierAll func(context.Context)
+
+			if mode == 1 {
+				s := f.open(t)
+				check(t, s.Commit(mutateWithRelay()))
+				leaderAPI = &snapshot.API{
+					Mode:   1,
+					Store:  s,
+					Writer: consensus.Single{Store: s},
+					// Intentionally EMPTY static Viewers map!
+					Admins: map[[32]byte]bool{admin1SPKI: true},
+				}
+				leaderPipe = &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+				srv := &http.Server{Handler: leaderAPI, TLSConfig: consensus.TLS(serverCert, roots)}
+				go srv.ServeTLS(leaderPipe, "", "")
+				t.Cleanup(func() { srv.Close() })
+				followerAPI = leaderAPI
+				followerPipe = leaderPipe
+				barrierAll = func(context.Context) {}
+			} else {
+				ids := []uint64{1, 2, 3}
+				raftCerts := map[uint64]tls.Certificate{}
+				raftPins := map[uint64][32]byte{}
+				raftHosts := map[uint64]string{}
+				raftPipes := map[string]*pipes{}
+				raftRoots := x509.NewCertPool()
+				for _, id := range ids {
+					raftCerts[id], raftPins[id] = cert(t)
+					raftRoots.AddCert(raftCerts[id].Leaf)
+					raftHosts[id] = fmt.Sprintf("directory.example:%d", 9200+id)
+					raftPipes[raftHosts[id]] = &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+				}
+				nodes := map[uint64]*consensus.Node{}
+				stores := map[uint64]*state.Store{}
+				apis := map[uint64]*snapshot.API{}
+				apiPipes := map[uint64]*pipes{}
+				for _, id := range ids {
+					rcfg := consensus.TLS(raftCerts[id], raftRoots)
+					h := &consensus.HTTPS{
+						ID:     id,
+						Hosts:  raftHosts,
+						Pins:   raftPins,
+						Config: rcfg.Clone(),
+						DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+							return raftPipes[addr].dial(ctx, network, addr)
+						},
+					}
+					stores[id] = f.open(t)
+					n, err := consensus.Start(filepath.Join(t.TempDir(), "raft"), id, ids, stores[id], h)
+					check(t, err)
+					h.Node = n
+					nodes[id] = n
+					t.Cleanup(func() { check(t, n.Close()) })
+					rsrv := &http.Server{Handler: h, TLSConfig: rcfg.Clone()}
+					go rsrv.ServeTLS(raftPipes[raftHosts[id]], "", "")
+					t.Cleanup(func() { rsrv.Close() })
+
+					api := &snapshot.API{
+						Mode:   2,
+						RaftID: id,
+						Leader: n.Leader,
+						Store:  stores[id],
+						Writer: n,
+						// Intentionally EMPTY static Viewers map!
+						Admins: map[[32]byte]bool{admin1SPKI: true},
+					}
+					n.SetAdminHandler(func(admins [][32]byte) {
+						_ = api.SetAdmins(admins)
+					})
+					apis[id] = api
+					ap := &pipes{ch: make(chan net.Conn), done: make(chan struct{})}
+					apiPipes[id] = ap
+					asrv := &http.Server{Handler: api, TLSConfig: consensus.TLS(serverCert, roots)}
+					go asrv.ServeTLS(ap, "", "")
+					t.Cleanup(func() { asrv.Close() })
+				}
+				eventually(t, func() bool { return nodes[1].Leader() != 0 })
+				leaderID := nodes[1].Leader()
+				followerID := leaderID%3 + 1
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				check(t, nodes[leaderID].Submit(ctx, mutateWithRelay()))
+				for _, id := range ids {
+					check(t, nodes[id].Barrier(ctx))
+				}
+				leaderAPI = apis[leaderID]
+				leaderPipe = apiPipes[leaderID]
+				followerAPI = apis[followerID]
+				followerPipe = apiPipes[followerID]
+				barrierAll = func(bctx context.Context) {
+					for _, id := range ids {
+						check(t, nodes[id].Barrier(bctx))
+					}
+				}
+			}
+
+			makeClient := func(c tls.Certificate, pipe *pipes) *http.Client {
+				hc := &http.Client{
+					Transport: &http.Transport{
+						DialContext:       pipe.dial,
+						TLSClientConfig:   consensus.TLS(c, roots),
+						ForceAttemptHTTP2: true,
+					},
+					Timeout: 5 * time.Second,
+				}
+				t.Cleanup(hc.CloseIdleConnections)
+				return hc
+			}
+
+			admin1Leader := makeClient(admin1Cert, leaderPipe)
+			admin2Follower := makeClient(admin2Cert, followerPipe)
+			outsiderFollower := makeClient(outsiderCert, followerPipe)
+			readerFollower := makeClient(readerCert, followerPipe)
+
+			const baseURL = "https://directory.example"
+
+			// Known-bad: unknown/outsider SPKI fails closed with HTTP 403 on view, stream, diagnostics.
+			for _, path := range []string{"/v3/view", "/v3/stream", "/v3/diagnostics"} {
+				resp, err := outsiderFollower.Get(baseURL + path)
+				check(t, err)
+				resp.Body.Close()
+				if resp.StatusCode != 403 {
+					t.Fatalf("outsider GET %s returned %d, want 403", path, resp.StatusCode)
+				}
+			}
+
+			// Known-bad: valid dynamically-derived viewer (non-admin) succeeds on GET /v3/view & /v3/diagnostics,
+			// but fails closed with HTTP 403 on POST /v3/mappings, /v3/admins, /v3/records.
+			resp, err := readerFollower.Get(baseURL + "/v3/diagnostics")
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("dynamic reader GET /v3/diagnostics returned %d, want 200", resp.StatusCode)
+			}
+			for _, path := range []string{"/v3/mappings", "/v3/admins", "/v3/records?expected_generation=1"} {
+				r2, err := readerFollower.Post(baseURL+path, "application/json", strings.NewReader("{}"))
+				check(t, err)
+				r2.Body.Close()
+				if r2.StatusCode != 403 {
+					t.Fatalf("non-admin viewer POST %s returned %d, want 403", path, r2.StatusCode)
+				}
+			}
+
+			// 1. Live enrollment of a brand-new device without restarting ndx-ipd!
+			lateID, err := f.n.Enroll("default", "latejoin", now())
+			check(t, err)
+			check(t, f.n.Grant("latejoin", "provider", now()))
+			lateNode := f.n.Nodes[len(f.n.Nodes)-1]
+			lateCert, _ := certForSeed(t, lateNode.TLS)
+			roots.AddCert(lateCert.Leaf)
+			lateFollower := makeClient(lateCert, followerPipe)
+
+			// Before committing gen 2, latejoin is unknown -> 403.
+			resp, err = lateFollower.Get(baseURL + "/v3/view")
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 403 {
+				t.Fatalf("uncommitted latejoin GET /v3/view returned %d, want 403", resp.StatusCode)
+			}
+
+			// Admin posts gen 2 enrolling latejoin.
+			m2 := mutateWithRelay()
+			var buf2 bytes.Buffer
+			check(t, snapshot.Write(&buf2, m2.Records))
+			resp, err = admin1Leader.Post(baseURL+"/v3/records?expected_generation=1", "application/octet-stream", &buf2)
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatalf("POST /v3/records gen 2 returned %d", resp.StatusCode)
+			}
+			barrierAll(t.Context())
+
+			// Immediately after gen 2, latejoin authenticates on follower /v3/view and /v3/diagnostics (HTTP 200) without restart!
+			resp, err = lateFollower.Get(baseURL + "/v3/diagnostics")
+			check(t, err)
+			var diag map[string]int64
+			check(t, json.NewDecoder(resp.Body).Decode(&diag))
+			resp.Body.Close()
+			if resp.StatusCode != 200 || diag["viewer_count"] != 4 {
+				t.Fatalf("latejoin diagnostics status=%d data=%v", resp.StatusCode, diag)
+			}
+			resp, err = lateFollower.Get(baseURL + "/v3/view?minimum_generation=2")
+			check(t, err)
+			if resp.StatusCode != 200 {
+				resp.Body.Close()
+				t.Fatalf("latejoin GET /v3/view returned %d, want 200", resp.StatusCode)
+			}
+			lateViewRaw, err := snapshot.Read(resp.Body, true)
+			resp.Body.Close()
+			check(t, err)
+			latePin := f.pin
+			if _, err := enrollment.VerifyView(&latePin, lateViewRaw, w.ID(lateID), now()); err != nil {
+				t.Fatalf("latejoin VerifyView failed: %v", err)
+			}
+
+			// 2. Live relay Mappings propagation to an active /v3/stream subscriber (on follower in Mode 2) without restart!
+			streamCtx, streamCancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer streamCancel()
+			gotHandle := make(chan w.Handles, 4)
+			streamPin := f.pin
+			streamStarted := make(chan struct{}, 1)
+			var streamOnce sync.Once
+			streamClient := &http.Client{
+				Transport: &http.Transport{
+					DialContext:       followerPipe.dial,
+					TLSClientConfig:   consensus.TLS(readerCert, roots),
+					ForceAttemptHTTP2: true,
+				},
+			}
+			defer streamClient.CloseIdleConnections()
+			go func() {
+				_ = snapshot.Follow(streamCtx, streamClient, baseURL+"/v3/stream?minimum_generation=2", func(raw [][]byte) error {
+					recs, err := enrollment.VerifyView(&streamPin, raw, f.reader, now())
+					if err != nil {
+						return err
+					}
+					streamOnce.Do(func() { close(streamStarted) })
+					v := recs[streamPin.Last].Body.Fields.(w.PeerView)
+					if len(v.Handles) > 0 {
+						gotHandle <- v.Handles
+					}
+					return nil
+				})
+			}()
+			select {
+			case <-streamStarted:
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for initial /v3/stream view")
+			}
+
+			// Known-bad mappings payloads -> HTTP 400 leaving state intact.
+			for _, badJSON := range []string{
+				`{}`,
+				`{"mappings":[],"unknown":1}`,
+				`{"mappings":[{"Viewer":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}`,
+			} {
+				rBad, err := admin1Leader.Post(baseURL+"/v3/mappings", "application/json", strings.NewReader(badJSON))
+				check(t, err)
+				rBad.Body.Close()
+				if rBad.StatusCode != 400 {
+					t.Fatalf("invalid POST /v3/mappings %s returned %d, want 400", badJSON, rBad.StatusCode)
+				}
+			}
+
+			wantHandle := w.Handle{Device: f.provider, Server: relayID, Value: w.Nonce{7, 8, 9}}
+			payload, err := json.Marshal(map[string]any{
+				"mappings": []enrollment.Mapping{{Viewer: f.reader, Handle: wantHandle, Expires: now() + 45}},
+			})
+			check(t, err)
+			genBefore := leaderAPI.Store.Generation()
+			resp, err = admin1Leader.Post(baseURL+"/v3/mappings", "application/json", bytes.NewReader(payload))
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatalf("POST /v3/mappings returned %d, want 204", resp.StatusCode)
+			}
+			if leaderAPI.Store.Generation() != genBefore {
+				t.Fatalf("POST /v3/mappings advanced Generation from %d to %d", genBefore, leaderAPI.Store.Generation())
+			}
+			select {
+			case handles := <-gotHandle:
+				if !slices.Equal(handles, w.Handles{wantHandle}) {
+					t.Fatalf("stream received handles %+v, want %+v", handles, wantHandle)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("active /v3/stream subscriber did not receive updated PeerView.Handles")
+			}
+			streamCancel()
+
+			// 3. Revoking latejoin via POST /v3/records immediately rejects its SPKI with HTTP 403!
+			f.revoke(t, w.ID(lateID))
+			m3 := mutateWithRelay()
+			var buf3 bytes.Buffer
+			check(t, snapshot.Write(&buf3, m3.Records))
+			resp, err = admin1Leader.Post(baseURL+"/v3/records?expected_generation=2", "application/octet-stream", &buf3)
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatalf("POST /v3/records gen 3 returned %d", resp.StatusCode)
+			}
+			barrierAll(t.Context())
+			for _, path := range []string{"/v3/view", "/v3/stream", "/v3/diagnostics"} {
+				rRev, err := lateFollower.Get(baseURL + path)
+				check(t, err)
+				rRev.Body.Close()
+				if rRev.StatusCode != 403 {
+					t.Fatalf("revoked latejoin GET %s returned %d, want 403", path, rRev.StatusCode)
+				}
+			}
+
+			// 4. Live admin SPKI rotation via POST /v3/admins!
+			// Known-bad admin payloads -> HTTP 400 leaving admin1 active.
+			admin2Hex := hex.EncodeToString(admin2SPKI[:])
+			for _, badAdmins := range []string{
+				`{"admins":[]}`,
+				`{"admins":["` + strings.Repeat("0", 64) + `"]}`,
+				`{"admins":["` + admin2Hex + `","` + strings.ToUpper(admin2Hex) + `"]}`,
+				`{"admins":["` + admin2Hex + `"],"extra":true}`,
+			} {
+				rBad, err := admin1Leader.Post(baseURL+"/v3/admins", "application/json", strings.NewReader(badAdmins))
+				check(t, err)
+				rBad.Body.Close()
+				if rBad.StatusCode != 400 {
+					t.Fatalf("invalid POST /v3/admins %s returned %d, want 400", badAdmins, rBad.StatusCode)
+				}
+			}
+
+			// Rotate admin set from [admin1] to [admin2].
+			rotBody, err := json.Marshal(map[string]any{"admins": []string{admin2Hex}})
+			check(t, err)
+			resp, err = admin1Leader.Post(baseURL+"/v3/admins", "application/json", bytes.NewReader(rotBody))
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatalf("POST /v3/admins returned %d, want 204", resp.StatusCode)
+			}
+			barrierAll(t.Context())
+
+			// Removed admin1 is immediately rejected with HTTP 403 on both /v3/mappings and /v3/admins!
+			for _, path := range []string{"/v3/mappings", "/v3/admins"} {
+				rOld, err := admin1Leader.Post(baseURL+path, "application/json", strings.NewReader(`{"mappings":[]}`))
+				check(t, err)
+				rOld.Body.Close()
+				if rOld.StatusCode != 403 {
+					t.Fatalf("removed admin1 POST %s returned %d, want 403", path, rOld.StatusCode)
+				}
+			}
+
+			// New admin2 is immediately authorized (even on follower in Mode 2)!
+			resp, err = admin2Follower.Post(baseURL+"/v3/mappings", "application/json", strings.NewReader(`{"mappings":[]}`))
+			check(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatalf("rotated admin2 POST /v3/mappings on follower returned %d, want 204", resp.StatusCode)
+			}
+			_ = followerAPI
+		})
 	}
 }

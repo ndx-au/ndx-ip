@@ -245,6 +245,7 @@ type Cursor struct {
 	Viewer, State w.ID
 	Generation    uint64
 	Objects       w.IDs
+	ViewSequence  uint64
 }
 
 // Mapping is short-lived local provisioning from an authenticated relay
@@ -310,7 +311,7 @@ func (z *Zone) Publish(key crypto.KeyPair, dev w.ID, now uint64, prev Cursor, ma
 		return r.Body.ID(), err
 	}
 	gen := z.Pin.Generation
-	next := Cursor{dev, prev.State, gen, v.Objects}
+	next := Cursor{Viewer: dev, State: prev.State, Generation: gen, Objects: v.Objects, ViewSequence: prev.ViewSequence}
 	if prev.Generation == 0 {
 		next.State, err = sign(42, gen, w.ZoneCheckpoint{Network: v.Network, Previous: w.Optional(z.previous), Checkpoint: v.Checkpoint, Live: v.Objects})
 	} else if prev.Generation != gen {
@@ -319,7 +320,12 @@ func (z *Zone) Publish(key crypto.KeyPair, dev w.ID, now uint64, prev Cursor, ma
 	if err != nil {
 		return nil, prev, err
 	}
-	_, err = sign(40, now+gen, v)
+	viewSeq := now + gen
+	if viewSeq <= prev.ViewSequence {
+		viewSeq = prev.ViewSequence + 1
+	}
+	_, err = sign(40, viewSeq, v)
+	next.ViewSequence = viewSeq
 	return out, next, err
 }
 
@@ -404,6 +410,27 @@ func (z *Zone) ManifestMinimum() uint64 {
 		return 1
 	}
 	return uint64(z.graph.manifest.Minimum)
+}
+
+// Viewers derives the active viewer TLS SPKI -> Device ID mapping from verified
+// IPNodeRecords in the committed zone, excluding denied devices.
+func (z *Zone) Viewers() map[[32]byte]w.ID {
+	out := map[[32]byte]w.ID{}
+	if z == nil || z.graph == nil {
+		return out
+	}
+	for _, id := range z.graph.byKind[33] {
+		rec, ok := z.graph.records[id]
+		if !ok {
+			continue
+		}
+		node, ok := rec.Body.Fields.(w.IPNodeRecord)
+		if !ok || node.TLS == (w.ID{}) || slices.Contains(z.Pin.Denied, node.Device) {
+			continue
+		}
+		out[[32]byte(node.TLS)] = node.Device
+	}
+	return out
 }
 
 // Checkpoint signs the full zone for the durable archive, never for viewers.

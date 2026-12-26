@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ndx-au/ndx-ip/directory/state"
+	"github.com/ndx-au/ndx-ip/enrollment"
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -25,6 +26,13 @@ import (
 type Writer interface {
 	Submit(context.Context, state.Mutation) error
 	Barrier(context.Context) error
+}
+
+// RuntimeWriter replicates runtime directory control state (short-lived relay
+// handle mappings and admin SPKI rotation) without advancing signed Generation.
+type RuntimeWriter interface {
+	SubmitMappings(context.Context, []enrollment.Mapping, uint64) error
+	SubmitAdmins(context.Context, [][32]byte) error
 }
 
 type Single struct{ Store *state.Store }
@@ -37,12 +45,43 @@ func (s Single) Submit(ctx context.Context, m state.Mutation) error {
 }
 func (Single) Barrier(ctx context.Context) error { return ctx.Err() }
 
+func (s Single) SubmitMappings(ctx context.Context, mappings []enrollment.Mapping, now uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.SetMappings(mappings, now)
+}
+
+func (Single) SubmitAdmins(ctx context.Context, admins [][32]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return validateAdmins(admins)
+}
+
+func validateAdmins(admins [][32]byte) error {
+	if len(admins) == 0 {
+		return broken
+	}
+	seen := make(map[[32]byte]bool, len(admins))
+	for _, a := range admins {
+		if a == ([32]byte{}) || seen[a] {
+			return broken
+		}
+		seen[a] = true
+	}
+	return nil
+}
+
 // Transport queues serialized messages without blocking the Ready loop.
 type Transport interface{ Send(uint64, []byte) }
 
 type Node struct {
+	mu             sync.RWMutex
 	id             uint64
 	voters         []uint64
+	admins         [][32]byte
+	onAdmins       func([][32]byte)
 	r              raft.Node
 	db             *bolt.DB
 	mem            *raft.MemoryStorage
@@ -169,9 +208,16 @@ func (n *Node) restore(tx *bolt.Tx) error {
 		}
 		es, err := n.mem.Entries(n.applied+1, n.applied+2, ^uint64(0))
 		var cmd command
-		if err != nil || len(es) != 1 || json.Unmarshal(es[0].Data, &cmd) != nil || cmd.Mutation.Expected != gen || cmd.Floor != 0 {
+		if err != nil || len(es) != 1 || json.Unmarshal(es[0].Data, &cmd) != nil || cmd.Mutation.Expected != gen || cmd.Floor != 0 || cmd.HasMappings || len(cmd.Admins) > 0 {
 			return broken
 		}
+	}
+	if raw := b.Get([]byte("admins")); raw != nil {
+		var admins [][32]byte
+		if json.Unmarshal(raw, &admins) != nil || validateAdmins(admins) != nil {
+			return broken
+		}
+		n.admins = admins
 	}
 	return n.mem.SetHardState(h)
 }
@@ -297,9 +343,32 @@ func (n *Node) MemoryWALCount() uint64 {
 }
 
 type command struct {
-	Floor    uint64 `json:",omitempty"`
-	ID       string
-	Mutation state.Mutation
+	Floor       uint64               `json:",omitempty"`
+	ID          string               `json:",omitempty"`
+	Mutation    state.Mutation       `json:",omitempty"`
+	HasMappings bool                 `json:",omitempty"`
+	Mappings    []enrollment.Mapping `json:",omitempty"`
+	MappingsAt  uint64               `json:",omitempty"`
+	Admins      [][32]byte           `json:",omitempty"`
+}
+
+// SetAdminHandler registers a callback invoked whenever replicated admin SPKI
+// rotation commits (and immediately if a rotated admin set was restored from disk).
+func (n *Node) SetAdminHandler(fn func([][32]byte)) {
+	n.mu.Lock()
+	n.onAdmins = fn
+	existing := slices.Clone(n.admins)
+	n.mu.Unlock()
+	if fn != nil && len(existing) > 0 {
+		fn(existing)
+	}
+}
+
+// Admins returns the latest Raft-replicated admin SPKI set, or nil if none has been rotated.
+func (n *Node) Admins() [][32]byte {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return slices.Clone(n.admins)
 }
 
 func (n *Node) finish(id string, err error) {
@@ -330,11 +399,39 @@ func (n *Node) ready(rd raft.Ready) error {
 		if len(e.Data) > 0 && json.Unmarshal(e.Data, &cmd) != nil {
 			return broken
 		}
-		if len(e.Data) > 0 && cmd.Floor == 0 {
-			var err error
-			rejected, err = n.store.Apply(cmd.Mutation)
-			if err != nil {
-				return err
+		if len(e.Data) > 0 {
+			switch {
+			case cmd.Floor != 0:
+			case cmd.HasMappings:
+				rejected = n.store.SetMappings(cmd.Mappings, cmd.MappingsAt)
+			case len(cmd.Admins) > 0:
+				if err := validateAdmins(cmd.Admins); err != nil {
+					rejected = err
+				} else {
+					rawAdmins, err := json.Marshal(cmd.Admins)
+					if err != nil {
+						return err
+					}
+					if err := n.db.Update(func(tx *bolt.Tx) error {
+						return tx.Bucket(meta).Put([]byte("admins"), rawAdmins)
+					}); err != nil {
+						return err
+					}
+					copied := slices.Clone(cmd.Admins)
+					n.mu.Lock()
+					n.admins = copied
+					handler := n.onAdmins
+					n.mu.Unlock()
+					if handler != nil {
+						handler(slices.Clone(copied))
+					}
+				}
+			default:
+				var err error
+				rejected, err = n.store.Apply(cmd.Mutation)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		n.applied = e.GetIndex()
@@ -428,6 +525,30 @@ func (n *Node) wait(ctx context.Context, send func(string) error) error {
 func (n *Node) Submit(ctx context.Context, m state.Mutation) error {
 	return n.wait(ctx, func(id string) error {
 		raw, err := json.Marshal(command{ID: id, Mutation: m})
+		if err != nil {
+			return err
+		}
+		return n.r.Propose(ctx, raw)
+	})
+}
+func (n *Node) SubmitMappings(ctx context.Context, mappings []enrollment.Mapping, now uint64) error {
+	if err := state.ValidateMappings(mappings); err != nil {
+		return err
+	}
+	return n.wait(ctx, func(id string) error {
+		raw, err := json.Marshal(command{ID: id, HasMappings: true, Mappings: slices.Clone(mappings), MappingsAt: now})
+		if err != nil {
+			return err
+		}
+		return n.r.Propose(ctx, raw)
+	})
+}
+func (n *Node) SubmitAdmins(ctx context.Context, admins [][32]byte) error {
+	if err := validateAdmins(admins); err != nil {
+		return err
+	}
+	return n.wait(ctx, func(id string) error {
+		raw, err := json.Marshal(command{ID: id, Admins: slices.Clone(admins)})
 		if err != nil {
 			return err
 		}

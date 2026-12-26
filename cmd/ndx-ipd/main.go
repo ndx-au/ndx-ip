@@ -190,6 +190,9 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer voter.Close()
+		voter.SetAdminHandler(func(admins [][32]byte) {
+			_ = api.SetAdmins(admins)
+		})
 		link.Node = voter
 		api.Writer = voter
 		api.Leader = voter.Leader
@@ -276,7 +279,7 @@ func main() {
 
 func (b bootstrap) authorize() (*snapshot.API, crypto.KeyPair, error) {
 	signer, err := crypto.NewEd25519FromSeed(b.DirectorySeed)
-	if err != nil || w.Digest("KEYS", signer.Public()) != b.Pin.Directory || len(b.Admins) == 0 || len(b.Viewers) == 0 {
+	if err != nil || w.Digest("KEYS", signer.Public()) != b.Pin.Directory || len(b.Admins) == 0 {
 		return nil, crypto.KeyPair{}, invalid
 	}
 	api := &snapshot.API{Mode: b.Pin.OnlineMode, Admins: map[[32]byte]bool{}, Viewers: map[[32]byte]w.ID{}}

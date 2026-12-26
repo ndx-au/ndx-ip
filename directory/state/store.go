@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -35,6 +36,7 @@ type Store struct {
 	key      crypto.KeyPair
 	pin      enrollment.Pin
 	zone     *enrollment.Zone
+	viewers  map[[32]byte]w.ID
 	head     [32]byte
 	sealKey  []byte
 	mappings []enrollment.Mapping
@@ -64,7 +66,7 @@ func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollm
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{sealKey: sealKey, mappings: slices.Clone(mappings), db: db, key: key, pin: p, changed: make(chan struct{})}
+	s := &Store{sealKey: sealKey, mappings: slices.Clone(mappings), db: db, key: key, pin: p, viewers: map[[32]byte]w.ID{}, changed: make(chan struct{})}
 	err = db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(archive)
 		if err != nil {
@@ -81,6 +83,9 @@ func Open(path string, p enrollment.Pin, key crypto.KeyPair, mappings ...enrollm
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	if s.zone != nil {
+		s.viewers = s.zone.Viewers()
 	}
 	return s, nil
 }
@@ -321,6 +326,71 @@ func (s *Store) Generation() uint64 {
 	return s.zone.Pin.Generation
 }
 
+// Viewer resolves an active, non-denied viewer device ID by its verified
+// IPNodeRecord TLS SPKI digest.
+func (s *Store) Viewer(spki [32]byte) (w.ID, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dev, ok := s.viewers[spki]
+	return dev, ok
+}
+
+// Viewers returns a snapshot of active verified viewer SPKI -> Device mappings.
+func (s *Store) Viewers() map[[32]byte]w.ID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.viewers) == 0 {
+		return map[[32]byte]w.ID{}
+	}
+	return maps.Clone(s.viewers)
+}
+
+// Denied reports whether dev is permanently denied in the current committed zone.
+func (s *Store) Denied(dev w.ID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.zone != nil && slices.Contains(s.zone.Pin.Denied, dev)
+}
+
+// ValidateMappings checks that every relay handle mapping has non-zero identity,
+// relay server, handle nonce, and expiry timestamp.
+func ValidateMappings(mappings []enrollment.Mapping) error {
+	for _, m := range mappings {
+		if m.Viewer == (w.ID{}) || m.Handle.Device == (w.ID{}) || m.Handle.Server == (w.ID{}) || m.Handle.Value == (w.Nonce{}) || m.Expires == 0 {
+			return invalid
+		}
+	}
+	return nil
+}
+
+// Mappings returns a copy of the currently active short-lived relay handle mappings.
+func (s *Store) Mappings() []enrollment.Mapping {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.mappings)
+}
+
+// SetMappings validates, prunes expired entries, atomically replaces active
+// short-lived relay handle mappings, and wakes /v3/stream subscribers without
+// advancing signed directory Generation.
+func (s *Store) SetMappings(mappings []enrollment.Mapping, now uint64) error {
+	if err := ValidateMappings(mappings); err != nil {
+		return err
+	}
+	active := make([]enrollment.Mapping, 0, len(mappings))
+	for _, m := range mappings {
+		if m.Expires > now {
+			active = append(active, m)
+		}
+	}
+	s.mu.Lock()
+	s.mappings = active
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+	return nil
+}
+
 // Rollbacks must restore historical names and services for surviving nodes.
 // The ordinary verifier still requires current grants and cumulative denials.
 func restored(old, live [][]byte) bool {
@@ -454,6 +524,7 @@ func (s *Store) Apply(m Mutation) (rejected, storage error) {
 	if storage == nil && rejected == nil {
 		s.head = head
 		s.zone = z
+		s.viewers = z.Viewers()
 		close(s.changed)
 		s.changed = make(chan struct{})
 	}
@@ -467,7 +538,7 @@ func (s *Store) Commit(m Mutation) error {
 
 func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]byte, enrollment.Cursor, <-chan struct{}, error) {
 	s.mu.RLock()
-	z, changed, head := s.zone, s.changed, s.head
+	z, changed, head, mappings := s.zone, s.changed, s.head, slices.Clone(s.mappings)
 	s.mu.RUnlock()
 	if z == nil || z.Pin.Generation < minimum {
 		return nil, c, changed, w.Fail(w.ROLLBACK, "generation floor")
@@ -478,7 +549,7 @@ func (s *Store) View(dev w.ID, minimum, now uint64, c enrollment.Cursor) ([][]by
 	if c.Generation != 0 && c.Generation+1 < z.Pin.Generation {
 		c = enrollment.Cursor{}
 	}
-	raw, next, err := z.Publish(s.key, dev, now, c, s.mappings...)
+	raw, next, err := z.Publish(s.key, dev, now, c, mappings...)
 	if err == nil && c.Generation == 0 && z.Pin.Generation >= 1 {
 		start := max(uint64(1), z.ManifestMinimum())
 		if start > z.Pin.Generation {
