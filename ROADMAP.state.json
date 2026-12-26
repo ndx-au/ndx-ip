@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
-  "reconciled_at": "2026-12-26T05:44:58Z",
+  "reconciled_at": "2026-12-26T05:49:44Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "5a51393a5688f6897d339152c81e1b8ccb555eddd1053b1c8f21a01e988d6a27",
+  "roadmap_sha256": "db4d627e5137d0d3a82b596f2c58b4728089c255baa766656b477ee66cf0c396",
   "phases": {
     "P00": {
       "milestone": "M0",
@@ -697,9 +697,89 @@
     "P13": {
       "milestone": "M7",
       "title": "Structured observability, reproducible releases, and thin broker SDKs",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "required_slices": []
+      "earliest_eligible_slice": "P13-S01",
+      "required_slices": [
+        {
+          "id": "P13-S01",
+          "title": "[P13-S01] Add pure-stdlib log/slog structured logging and Prometheus metrics endpoints across ndx-ipd, ndx-relay, and ndx-netd",
+          "issue_number": 37,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/37",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T05:49:18Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S02",
+          "title": "[P13-S02] Add reproducible 7-target static release builder, release workflow, and systemd/BSD service unit templates",
+          "issue_number": 38,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/38",
+          "depends_on": [
+            "P13-S01"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T05:49:20Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S03",
+          "title": "[P13-S03] Implement thin Python and TypeScript /broker/v1/ client SDKs verified against pinned protocol fixtures and live ndx-netd",
+          "issue_number": 39,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/39",
+          "depends_on": [],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T05:49:21Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S04",
+          "title": "[P13-S04] External qualification drills: separate-UID ndx-netd + Mode 2 failover, multi-host NAT via ndx-relay, and native BSD/macOS suites",
+          "issue_number": 40,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/40",
+          "depends_on": [
+            "P13-S01",
+            "P13-S02",
+            "P13-S03"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T05:49:23Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        },
+        {
+          "id": "P13-S05",
+          "title": "[P13-S05] Integrated P13 phase-exit verification, release/SDK/telemetry gates, and honest external-qualification status",
+          "issue_number": 41,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/41",
+          "depends_on": [
+            "P13-S01",
+            "P13-S02",
+            "P13-S03",
+            "P13-S04"
+          ],
+          "observed_state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-26T05:49:24Z",
+          "comments_count": 0,
+          "verification_evidence": [],
+          "blocking_evidence": []
+        }
+      ],
+      "flags": [],
+      "notes": "Composed 2026-12-26 across five slices (#37-#41); P13-S01 (#37) and P13-S03 (#39) are unblocked on disjoint packages. P13-S04 (#40) explicitly separates automatable drill scripts/runbooks from externally owned multi-host NAT, separate-UID, and native OpenBSD/FreeBSD/macOS execution."
     }
   },
   "flags": {

@@ -248,3 +248,13 @@ Ship production operational tooling, structured telemetry, reproducible tagged s
   - Publish thin non-Go `/broker/v1/` client libraries (Python and TypeScript, plus optional Rust) verified directly against `broker/testdata/protocol.json` and `ingress/phc/testdata/frames.json`.
 - **Exit gates** — Tagged release build produces verified static binaries (`readelf -d` / platform equivalent) with matching version output and checksums; Prometheus scrape and `slog` output cover all three daemons; all thin broker clients pass every positive and negative vector in `broker/testdata/protocol.json`; external qualification reports recorded in `.progress/`.
 - **Known-bad control** — Thin broker clients reusing an `Ndx-Request-Id` nonce, attempting a C2 write without `operation_id`, or targeting an unauthorized service must fail closed with `403` / `REPLAY` / `DENIED`; separate-UID unauthorized local user connecting to the broker socket must be rejected by kernel peer-credential verification.
+
+#### Workslice mappings
+
+| Slice ID | Issue | Outcome | Depends on |
+| --- | --- | --- | --- |
+| `P13-S01` | [#37](https://github.com/ndx-au/ndx-ip/issues/37) | Add pure-stdlib `log/slog` structured logging and Prometheus metrics endpoints across `ndx-ipd`, `ndx-relay`, and `ndx-netd` | — |
+| `P13-S02` | [#38](https://github.com/ndx-au/ndx-ip/issues/38) | Add reproducible 7-target static release builder, release workflow, and systemd/BSD service unit templates | `P13-S01` |
+| `P13-S03` | [#39](https://github.com/ndx-au/ndx-ip/issues/39) | Implement thin Python and TypeScript `/broker/v1/` client SDKs verified against pinned protocol fixtures and live `ndx-netd` | — |
+| `P13-S04` | [#40](https://github.com/ndx-au/ndx-ip/issues/40) | External qualification drills: separate-UID `ndx-netd` + Mode 2 failover, multi-host NAT via `ndx-relay`, and native BSD/macOS suites *(externally owned execution)* | `P13-S01`, `P13-S02`, `P13-S03` |
+| `P13-S05` | [#41](https://github.com/ndx-au/ndx-ip/issues/41) | Integrated `P13` phase-exit verification, release/SDK/telemetry gates, and honest external-qualification status | `P13-S01`, `P13-S02`, `P13-S03`, `P13-S04` |
