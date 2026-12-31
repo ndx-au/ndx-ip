@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -29,7 +30,7 @@ func TestCommandsDoNotOpenAuthority(t *testing.T) {
 	if err := run(t.Context(), []string{"--version"}, &out); err != nil || out.String() != "ndx-setup "+version.Version+"\n" {
 		t.Fatalf("version output %q, err %v", out.String(), err)
 	}
-	for _, args := range [][]string{{"-port", "65536"}, {"inventory"}, {"demo", "unknown"}, {"serve"}} {
+	for _, args := range [][]string{{"-port", "65536"}, {"inventory"}, {"supervise"}, {"supervise", "-runtime", "./runtime", "-role", "reader"}, {"supervise", "-runtime", "/runtime", "-role", "guest"}, {"demo", "unknown"}, {"serve"}} {
 		if err := run(t.Context(), args, io.Discard); err == nil {
 			t.Fatalf("accepted %v", args)
 		}
@@ -102,7 +103,8 @@ func TestWizard(t *testing.T) {
 	call("action/install", `{"confirm":true}`, 400)
 	raw := call("action/create", `{"confirm":true,"name":"demo","device":"lab","site":"home"}`, 200)
 	var current state
-	if err := json.Unmarshal(raw, &current); err != nil || current.Profile.Phase != "backup" || current.Dir != dir {
+	host, _ := os.Hostname()
+	if err := json.Unmarshal(raw, &current); err != nil || current.Profile.Phase != "backup" || current.Dir != dir || current.Host != host {
 		t.Fatal("profile creation did not reach recovery")
 	}
 	for _, forbidden := range []string{"Issuer", "ControlKey", "WG", "TLS", "Shares"} {
@@ -141,7 +143,17 @@ func TestRemovalWithoutInstalledServices(t *testing.T) {
 	}
 	do(owner, "create", `{"name":"test","device":"owner","site":"home","confirm":true}`)
 	do(owner, "backup", `{"confirm":true}`)
-	invitation := do(owner, "invite", `{"address":"127.0.0.1"}`).Invitation
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	input, err := json.Marshal(provision.Input{Address: "127.0.0.1", Port: uint16(port)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invitation := do(owner, "invite", string(input)).Invitation
 	code := do(reader, "join", `{"device":"reader","invitation":"`+invitation+`","confirm":true}`).Code
 	if code == "" || owner.State().(state).Profile.Code != "" {
 		t.Fatal("verification code must be obtained from reader")

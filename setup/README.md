@@ -39,7 +39,12 @@ remote working directory, run
 ssh -L 127.0.0.1:8484:127.0.0.1:8484 host './ndx-setup -no-browser -port 8484'
 ```
 
-Open the printed address exactly as shown. Use another free port in all three
+Open the full printed link in one tab, including everything after `#`.
+Opening only the host address shows sign-in help. If you use a private
+HTTPS endpoint managed by someone else, request its full sign-in link.
+If a link expires or you lose your original tab, restart the wizard with
+the same profile. Only check cookie settings if sign-in was accepted and
+the browser could not keep the session. Use another free port in all three
 places if necessary. The administration page only accepts its own loopback
 address. Pairing and updates use a separate authenticated LAN connection.
 
@@ -47,22 +52,34 @@ address. Pairing and updates use a separate authenticated LAN connection.
 
 1. Start setup on two trusted computers with stable private IPv4 addresses,
    synchronised clocks and encrypted local storage. For persistent operation
-   use Linux with a systemd user session on each machine.
+   use Linux with a systemd user session or OpenBSD with rc.d.
 2. On the owner, choose **Create a network**. Review who will hold the keys.
    The owner generates and retains credentials for both devices. Pick a site
-   and a device name, then prepare the recovery files as shown.
+   and a device name, then prepare the recovery files as shown. The
+   recovery screen identifies the host running setup. If you are remote,
+   connect to that host before using **Copy path** to locate the directory.
+   This copies a filesystem path only.
 3. Keep the three custodian keys separate from their encrypted shares.
    Recovery of the authority requires two matching pairs. Keep an independent
    encrypted backup of the current operational profile and trust history.
    Root recovery alone cannot restore those records.
-4. Choose the owner's LAN address. Transfer the five-minute invitation
+4. Choose the owner's LAN address and a TCP port (default `51822`).
+   If the port is busy, choose a free port from 1024 to 65535.
+   The wizard checks its local TLS listener. It cannot check a remote firewall
+   before the reader attempts to join. Allow inbound TCP to the displayed
+   address and port from the reader only. Keep that rule for future renewals.
+   Previously paired devices continue using their original port.
+   Transfer the five-minute invitation
    privately to the intended reader. On that computer choose **Join a network**
    and supply a distinct device name. The invitation includes the owner's TCP
    port, which the reader will need for future signed updates.
 5. Obtain the reader's code directly or through a separate trusted channel.
    On the owner, check the device name, enter the code and approve the
    one-way inventory read. Cancel on a mismatch and investigate before retrying.
-6. Follow the [Linux service guide](runtime/README.md) to install and test.
+6. Follow the [service guide](runtime/README.md) to install and test.
+   On OpenBSD choose **Prepare OpenBSD service**. Review the staged rc.d
+   script and run the displayed installation commands on the setup host.
+   Select **Check services** to verify the running broker.
    The broker listens on UDP 51820 on the owner and UDP 51821 on the reader.
    Pairing records permission. A successful **Test inventory read** from the
    reader verifies connectivity. Also test the reverse denial on the owner.
