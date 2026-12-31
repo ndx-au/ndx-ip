@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 280" width="640" height="280" role="img" aria-label="Sample two-device private network illustration showing a computer connecting privately to a service">
+  <defs>
+    <linearGradient id="tunnelGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0F6B6E" stop-opacity="0.18"/>
+      <stop offset="50%" stop-color="#0F6B6E" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#0F6B6E" stop-opacity="0.18"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#18222D" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Subtle warm background frame -->
+  <rect x="0" y="0" width="640" height="280" rx="16" fill="#F3EFE6"/>
+  <rect x="1" y="1" width="638" height="278" rx="15" fill="none" stroke="#DDD8CE" stroke-width="1.5"/>
+
+  <!-- Sample-only badge -->
+  <rect x="24" y="20" width="132" height="24" rx="12" fill="#E6F2F2" stroke="#0F6B6E" stroke-opacity="0.25" stroke-width="1"/>
+  <circle cx="38" cy="32" r="4" fill="#0F6B6E"/>
+  <text x="48" y="36" font-family="sans-serif" font-size="11" font-weight="600" fill="#0F6B6E">SAMPLE PREVIEW</text>
+
+  <!-- Private Tunnel Band -->
+  <rect x="210" y="122" width="220" height="44" rx="22" fill="url(#tunnelGrad)" stroke="#0F6B6E" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <!-- Tunnel Lock Pill -->
+  <rect x="262" y="131" width="116" height="26" rx="13" fill="#FFFFFF" stroke="#0F6B6E" stroke-width="1.5"/>
+  <!-- Lock Icon -->
+  <rect x="275" y="142" width="10" height="8" rx="2" fill="#0F6B6E"/>
+  <path d="M277 142 v-2.5 a3 3 0 0 1 6 0 v2.5" fill="none" stroke="#0F6B6E" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="291" y="148" font-family="sans-serif" font-size="11" font-weight="600" fill="#18222D">Private Tunnel</text>
+
+  <!-- Left Node: Your Computer -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="72" width="168" height="144" rx="14" fill="#FFFFFF" stroke="#DDD8CE" stroke-width="1.5"/>
+  </g>
+  <!-- Laptop Illustration -->
+  <rect x="92" y="96" width="72" height="46" rx="4" fill="#18222D"/>
+  <rect x="96" y="100" width="64" height="38" rx="2" fill="#E6F2F2"/>
+  <circle cx="128" cy="119" r="7" fill="#0F6B6E" fill-opacity="0.2"/>
+  <circle cx="128" cy="119" r="3.5" fill="#0F6B6E"/>
+  <path d="M84 144 h88 l-6 7 h-76 z" fill="#CBD5E1"/>
+  <text x="128" y="176" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="700" fill="#18222D">Your Computer</text>
+  <rect x="78" y="186" width="100" height="20" rx="6" fill="#F3EFE6"/>
+  <text x="128" y="200" text-anchor="middle" font-family="monospace" font-size="11" fill="#4A5866">sample-device</text>
+
+  <!-- Right Node: Sample Service -->
+  <g filter="url(#cardShadow)">
+    <rect x="428" y="72" width="168" height="144" rx="14" fill="#FFFFFF" stroke="#DDD8CE" stroke-width="1.5"/>
+  </g>
+  <!-- Service / Node Illustration -->
+  <rect x="484" y="94" width="56" height="54" rx="8" fill="#18222D"/>
+  <rect x="492" y="104" width="40" height="10" rx="2" fill="#2A3847"/>
+  <circle cx="498" cy="109" r="2" fill="#34D399"/>
+  <rect x="492" y="119" width="40" height="10" rx="2" fill="#2A3847"/>
+  <circle cx="498" cy="124" r="2" fill="#34D399"/>
+  <rect x="492" y="134" width="40" height="6" rx="2" fill="#2A3847"/>
+  <text x="512" y="176" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="700" fill="#18222D">Sample Service</text>
+  <rect x="462" y="186" width="100" height="20" rx="6" fill="#F3EFE6"/>
+  <text x="512" y="200" text-anchor="middle" font-family="monospace" font-size="11" fill="#4A5866">sample-service</text>
+
+  <!-- Bottom Caption -->
+  <text x="320" y="252" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#4A5866">Direct encrypted connection between your devices — no public exposure</text>
+</svg>

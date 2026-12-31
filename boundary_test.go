@@ -73,6 +73,10 @@ func validateBoundaries(graph importGraph, standard map[string]bool) []string {
 				if (within(source, modulePath+"/relay") || within(source, modulePath+"/cmd/ndx-relay")) && (target == "github.com/coder/websocket" || target == "golang.zx2c4.com/wireguard/conn") {
 					continue
 				}
+				// The OpenBSD inventory sandbox uses unveil on its socket directory.
+				if source == modulePath+"/setup/runtime" && target == "golang.org/x/sys/unix" {
+					continue
+				}
 				if source == modulePath+"/overlay/transport" && within(target, "golang.zx2c4.com/wireguard") {
 					continue
 				}
@@ -241,6 +245,16 @@ func TestPackageBoundaryKnownBadControl(t *testing.T) {
 			t.Fatalf("unapproved import must be rejected, got %v", violations)
 		}
 	})
+	t.Run("setup-unix-scope", func(t *testing.T) {
+		for _, source := range []string{"core", "overlay", "setup/web", "setup/runtime/child", "setup/runtimeextra"} {
+			if len(validateBoundaries(importGraph{modulePath + "/" + source: {"golang.org/x/sys/unix"}}, nil)) != 1 {
+				t.Fatal(source)
+			}
+		}
+		if len(validateBoundaries(importGraph{modulePath + "/setup/runtime": {"golang.org/x/sys/windows"}}, nil)) != 1 {
+			t.Fatal("unrelated x/sys import accepted")
+		}
+	})
 	t.Run("relay-websocket-scope", func(t *testing.T) {
 		for _, source := range []string{"overlay/transport", "core/wire", "cmd/ndxctl", "relayextra", "cmd/ndx-relayextra"} {
 			if len(validateBoundaries(importGraph{modulePath + "/" + source: {"github.com/coder/websocket"}}, nil)) != 1 {
@@ -327,6 +341,7 @@ func TestPackageBoundaryAllowedControl(t *testing.T) {
 		modulePath + "/overlay/admission": {modulePath + "/core/wire", modulePath + "/enrollment", modulePath + "/overlay/address", modulePath + "/overlay/service"},
 		modulePath + "/overlay/transport": {modulePath + "/core/identity", modulePath + "/overlay/address", modulePath + "/overlay/admission", "golang.zx2c4.com/wireguard/device"},
 		modulePath + "/directory/state":   {modulePath + "/core/identity", modulePath + "/overlay/address"},
+		modulePath + "/setup/runtime":     {"golang.org/x/sys/unix"},
 		modulePath + "/overlayextra":      {modulePath + "/directory/state"},
 	}
 	if violations := validateBoundaries(graph, map[string]bool{"fmt": true}); len(violations) != 0 {

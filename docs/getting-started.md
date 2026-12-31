@@ -13,6 +13,8 @@ status: stable
 This tutorial walks through your first sovereign `ndx-ip` network in Mode 0.
 You build static pure-Go binaries, generate a dual-signed customer root with 2-of-3 recovery shares, enroll two nodes, issue a service grant, and test a live encrypted overlay.
 
+For a guided browser walkthrough, try [NDX-IP Setup](../setup/README.md). It saves its own private profile separately from the CLI provisioning files used here.
+
 ## Prerequisites
 
 Prepare your workstation before you run the commands:
@@ -25,9 +27,10 @@ Prepare your workstation before you run the commands:
 
 <!-- ndx-ste-mode: procedure -->
 
-1. Build all four `ndx-ip` binaries with CGO disabled:
+1. Build all five `ndx-ip` binaries with CGO disabled:
 
 ```sh
+CGO_ENABLED=0 go build -o ./bin/ndx-setup ./cmd/ndx-setup
 CGO_ENABLED=0 go build -o ./bin/ndxctl ./cmd/ndxctl
 CGO_ENABLED=0 go build -o ./bin/ndx-ipd ./cmd/ndx-ipd
 CGO_ENABLED=0 go build -o ./bin/ndx-relay ./cmd/ndx-relay

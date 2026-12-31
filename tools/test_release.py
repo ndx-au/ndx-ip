@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -192,6 +193,12 @@ class ReleaseBuilderAndDeployTests(unittest.TestCase):
             archive1 = (out1 / f"ndx-ip_{version}_linux_amd64.tar.gz").read_bytes()
             archive2 = (out2 / f"ndx-ip_{version}_linux_amd64.tar.gz").read_bytes()
             self.assertEqual(archive1, archive2, "archive bytes differed between builds")
+
+            with tarfile.open(out1 / f"ndx-ip_{version}_linux_amd64.tar.gz") as archive:
+                for name in ("ndx-setup", "JetBrainsMono-OFL.txt", "PlusJakartaSans-OFL.txt"):
+                    member = archive.getmember(f"ndx-ip_{version}_linux_amd64/{name}")
+                    self.assertTrue(member.isfile())
+                    self.assertGreater(member.size, 0)
 
             # Known-bad control 1: flipping one byte in archive must fail checksum verification.
             tampered = bytearray(archive1)

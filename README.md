@@ -12,6 +12,21 @@ Each customer controls its own cryptographic trust root. Devices keep permanent 
 - Mode 1: One standalone `ndx-ipd` directory and DNS server.
 - Mode 2: A three-node or five-node `etcd/raft` high-availability `ndx-ipd` cluster.
 
+## Try the local setup wizard
+
+Run `./ndx-setup` from an extracted release, or build it from source.
+
+```sh
+CGO_ENABLED=0 go build -o ./bin/ndx-setup ./cmd/ndx-setup
+./bin/ndx-setup
+```
+
+Start with **Explore NDX-IP** for an offline practice network. The
+[setup guide](setup/README.md) also covers connecting two devices on one
+LAN, protecting recovery material and running the example with Linux
+systemd user services. This preview uses Mode 0 and requires manual renewal
+within 24 hours.
+
 ## Components
 
 The Go module splits embeddable client packages from server and host binaries:
@@ -20,6 +35,7 @@ The Go module splits embeddable client packages from server and host binaries:
 - `overlay/`: Pure-Go (`CGO_ENABLED=0`) userspace IPv6 overlay (`wireguard-go` and `gvisor/netstack`), capability-gated peer admission, mandatory hybrid TLS 1.3, and local DNS resolution.
 - `relay/`: Encrypted WebSocket relay (`ndx-relay.v1`) and direct-UDP or relay transport binding (`HybridBind`).
 - `directory/`: Replicated directory state (`etcd/raft` and `bbolt`), scoped `PeerView` generation, `ZoneDelta` streams, and `*.ndx.internal` DNS (`miekg/dns`).
+- [`cmd/ndx-setup`](setup/README.md) provides an embedded browser wizard, practice network and guided two-device enrolment.
 - [`cmd/ndxctl`](cmd/ndxctl/README.md): CLI for network genesis, 2-of-3 encrypted root recovery, enrollment, Mode 0 signed bundles, and the static proving demo.
 - [`cmd/ndx-ipd`](cmd/ndx-ipd/README.md): Standalone and high-availability directory and DNS server.
 - [`cmd/ndx-relay`](cmd/ndx-relay/README.md): Encrypted WireGuard datagram relay with zero customer decryption keys.
