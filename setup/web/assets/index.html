@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NDX-IP Setup</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <nav aria-label="Main">
+      <button class="brand" data-go="home"><img width="32" height="32" src="/mark.svg" alt="">NDX-IP Setup</button>
+      <span class="badge local">Local wizard</span>
+      <button class="plain" data-help="learn">Learning centre</button>
+      <button class="plain" data-help="glossary">Glossary</button>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <p>Opening local setup…</p>
+    <noscript>This wizard needs JavaScript to communicate with the local setup service.</noscript>
+  </main>
+  <div id="notice" role="alert"></div>
+  <div id="progress" role="status"></div>
+  <dialog aria-labelledby="help-title">
+    <form method="dialog"><button aria-label="Close" class="plain close">×</button></form>
+    <div id="help"></div>
+  </dialog>
+</body>
+</html>
