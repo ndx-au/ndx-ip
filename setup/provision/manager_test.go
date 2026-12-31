@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,11 +126,102 @@ func TestPrivateProfileAndRecovery(t *testing.T) {
 	}
 }
 
+func testPort(t *testing.T) uint16 {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).AddrPort().Port()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func TestPredictablePairingListener(t *testing.T) {
+	o, other, reader := fresh(t), fresh(t), fresh(t)
+	for _, m := range []*Manager{o, other} {
+		do(t, m, "create", create)
+		s := do(t, m, "backup", confirmed)
+		if s.Port != 51822 || s.ListenerReady {
+			t.Fatal("incorrect default or listener started before invitation")
+		}
+	}
+	in := Input{Address: "127.0.0.1"}
+	first := do(t, o, "invite", in)
+	if first.Port != 51822 || !first.ListenerReady || !strings.Contains(first.Invitation, "/127.0.0.1:51822/") || first.LastSeen != 0 {
+		t.Fatal("local listener must be verified without reporting a peer")
+	}
+	do(t, o, "cancel", Input{})
+	next := do(t, o, "invite", in)
+	if next.Port != first.Port || next.Invitation == first.Invitation {
+		t.Fatal("reissue changed the endpoint or reused a token")
+	}
+
+	s, err := other.Do(t.Context(), "invite", in)
+	if err == nil || !strings.Contains(err.Error(), "127.0.0.1:51822") || s.ListenerReady || s.Invitation != "" || s.Phase != "ready" {
+		t.Fatal("conflicting listener must fail with an actionable error and no invitation")
+	}
+	reject(t, other, "invite", Input{Address: in.Address, Port: 443})
+	in.Port = testPort(t)
+	custom := do(t, other, "invite", in)
+	if custom.Port != in.Port || !custom.ListenerReady {
+		t.Fatal("override ignored")
+	}
+	endpoint, _, err := parseInvitation(custom.Invitation)
+	if err != nil || endpoint.Port() != in.Port {
+		t.Fatal("incorrect custom endpoint")
+	}
+	do(t, other, "cancel", Input{})
+	s, err = reader.Do(t.Context(), "join", Input{Device: "reader", Invitation: custom.Invitation, Confirm: true})
+	if err == nil || !strings.Contains(err.Error(), endpoint.String()) || !strings.Contains(err.Error(), "firewall") || s.LastSeen != 0 || s.Phase != "empty" {
+		t.Fatal("unreachable endpoint must produce scoped troubleshooting guidance")
+	}
+	again := do(t, other, "invite", Input{Address: in.Address})
+	if again.Port != in.Port {
+		t.Fatal("lost selected port on retry")
+	}
+}
+
+func TestResumeExistingListener(t *testing.T) {
+	owner, reader := fresh(t), fresh(t)
+	in := invite(t, owner)
+	addr := owner.p.Endpoint
+	owner.Close()
+	// Simulate an existing profile created before configurable ports.
+	path := filepath.Join(owner.dir, "issuer")
+	persisted := decode[map[string]json.RawMessage](t, path, "profile.json")
+	delete(persisted, "port")
+	delete(persisted, "listenerReady")
+	if err := write(path, "profile.json", persisted); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	owner = openManager(t, owner.dir)
+	manual(t, owner)
+	if s := owner.Status(); s.ListenerReady || s.Invitation != "" || !strings.Contains(s.Message, addr.String()) {
+		t.Fatal("advertised an unreachable invitation during conflict")
+	}
+	ln.Close()
+	owner.poll(t.Context())
+	if s := owner.Status(); !s.ListenerReady || s.Port != addr.Port() || s.Invitation != in.Invitation || s.Message != "" {
+		t.Fatal("failed to resume original endpoint and pinned invitation")
+	}
+	if s := do(t, reader, "join", in); s.Port != addr.Port() || s.ListenerReady || s.Phase != "verifying" {
+		t.Fatal("reader failed to join on original port")
+	}
+}
+
 func invite(t *testing.T, owner *Manager) Input {
 	t.Helper()
 	do(t, owner, "create", create)
 	do(t, owner, "backup", confirmed)
-	s := do(t, owner, "invite", Input{Address: "127.0.0.1"})
+	s := do(t, owner, "invite", Input{Address: "127.0.0.1", Port: testPort(t)})
 	return Input{Device: "reader", Invitation: s.Invitation, Confirm: true}
 }
 

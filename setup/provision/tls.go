@@ -14,12 +14,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"syscall"
 	"time"
 
 	w "github.com/ndx-au/ndx-ip/core/wire"
@@ -159,6 +161,9 @@ func exchange(ctx context.Context, p profile, in request) (delivery, error) {
 	tr := &http.Transport{TLSClientConfig: conf, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 8192}
 	res, err := tr.RoundTrip(req)
 	if err != nil {
+		if op, ok := errors.AsType[*net.OpError](err); (ok && op.Op == "dial") || errors.Is(err, context.DeadlineExceeded) {
+			return out, fmt.Errorf("cannot reach the owner at TCP %s. Check that the invitation is still open and the owner's firewall allows this reader on TCP port %d", p.Endpoint, p.Endpoint.Port())
+		}
 		return out, errConnect
 	}
 	defer res.Body.Close()
@@ -195,12 +200,18 @@ func (m *Manager) startServer(p *profile) error {
 	cert := tls.Certificate{Certificate: [][]byte{p.OwnerCert}, PrivateKey: signer, Leaf: leaf}
 	ln, err := net.Listen("tcp4", p.Endpoint.String())
 	if err != nil {
-		return errors.New("cannot open the selected LAN address, check the interface and port")
+		switch {
+		case errors.Is(err, syscall.EADDRINUSE):
+			if p.Phase == "inviting" && p.Invitation == "" {
+				return fmt.Errorf("TCP %s is in use. Choose a different port or stop the other listener", p.Endpoint)
+			}
+			return fmt.Errorf("TCP %s is in use. Free the port so this wizard can reconnect", p.Endpoint)
+		case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+			return fmt.Errorf("cannot listen on TCP %s. Check local permissions and port restrictions", p.Endpoint)
+		}
+		return fmt.Errorf("cannot listen on TCP %s. Check the selected interface and port", p.Endpoint)
 	}
 	p.Endpoint = ln.Addr().(*net.TCPAddr).AddrPort()
-	if p.Phase == "inviting" && p.Invitation == "" {
-		p.Invitation = invitation(p.Endpoint, p.OwnerCert)
-	}
 	srv := &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 8 * time.Second, IdleTimeout: 3 * time.Second, MaxHeaderBytes: 8192}
 	// TLS verifies possession of the presented client key. Before approval
 	// the only accepted operation is claiming a valid one-time invitation.
@@ -254,7 +265,33 @@ func (m *Manager) startServer(p *profile) error {
 			m.mu.Unlock()
 		}
 	}()
+	if p.Phase == "inviting" {
+		if err := checkListener(p.Endpoint, cert); err != nil {
+			m.stopServer()
+			return fmt.Errorf("local TLS check failed for TCP %s. Check the LAN interface, local firewall and system clock", p.Endpoint)
+		}
+		if p.Invitation == "" {
+			p.Invitation = invitation(p.Endpoint, p.OwnerCert)
+		}
+	}
 	return nil
+}
+
+// checkListener verifies the actual local TLS endpoint before exposing its
+// invitation. Only a request from the reader proves the LAN path works.
+func checkListener(endpoint netip.AddrPort, cert tls.Certificate) error {
+	roots := x509.NewCertPool()
+	roots.AddCert(cert.Leaf)
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp4", endpoint.String(), &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{cert},
+	})
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }
 
 func (m *Manager) stopServer() {
