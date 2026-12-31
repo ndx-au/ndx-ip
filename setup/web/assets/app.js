@@ -61,7 +61,7 @@ function disconnect(message){
         <p>Open the one-time address printed by ndx-setup. For a remote machine, forward the same port over SSH and use the exact address.</p></div>`
 }
 async function refresh(){
-    const previous=state.profile, start=revision
+    const previous=state.profile, serviceMessage=state.runtime.message, start=revision
     const next=await (await request('state')).json()
     if(busy || start!==revision) return
     state=next
@@ -70,7 +70,7 @@ async function refresh(){
         checked=0
         if(!['practice','home'].includes(page))page=p.phase==='empty'?'home':'open'
         render()
-    } else if(page==='open' && (p.pending!==previous.pending || p.message!==previous.message)){
+    } else if(page==='open' && (p.pending!==previous.pending || p.message!==previous.message || next.runtime.message!==serviceMessage)){
         if(!main.querySelector('form:focus-within')) render(false)
     }
     // Update timestamps without replacing form fields or changing focus.
