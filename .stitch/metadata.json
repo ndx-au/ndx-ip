@@ -1,0 +1,30 @@
+{
+  "projectId": "6638314879886166084",
+  "designSystem": {
+    "name": "assets/5fa115427dda42a597a1408b3384e321",
+    "source": "list_design_systems.designSystems[0].designSystem.manifestJson.designMd",
+    "document": "setup/docs/design/DESIGN.md"
+  },
+  "screens": [
+    {
+      "name": "projects/6638314879886166084/screens/871daba27316460e91339175d4cc52cc",
+      "screenId": "871daba27316460e91339175d4cc52cc",
+      "title": "Sample Two-Device Private Network Illustration",
+      "sourceFile": "projects/6638314879886166084/files/fd25ce44fd1140818b24a79377d3aec4",
+      "screenshotFile": "projects/6638314879886166084/files/5ceb6b60038043c986030deb728cfa63",
+      "export": "setup/web/assets/network.svg",
+      "screenshot": "setup/docs/design/network.png"
+    },
+    {
+      "name": "projects/6638314879886166084/screens/799486530b864b9ea74b7538a867ca01",
+      "screenId": "799486530b864b9ea74b7538a867ca01",
+      "title": "NDX-IP Setup \u2014 Welcome",
+      "sourceFile": "projects/6638314879886166084/files/223c36f2a8904d5483bef645ecb00a34",
+      "screenshotFile": "projects/6638314879886166084/files/da7ba0e6dfb44a1b85ee2a29f6d16196",
+      "screenshot": "setup/docs/design/welcome.png",
+      "note": "The Stitch screenshot has an unresolved remote illustration. The local implementation uses the separately exported SVG. The HTML export references external resources and is excluded."
+    }
+  ],
+  "missing": [],
+  "localPreview": "setup/docs/home.png"
+}

@@ -5,6 +5,7 @@
 /ndx-relay
 /ndx-netd
 /ndxctl
+/ndx-setup
 *.exe
 *.test
 *.out

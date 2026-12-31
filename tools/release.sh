@@ -7,7 +7,7 @@
 set -eu
 
 ALL_TARGETS="linux/amd64 linux/arm64 openbsd/amd64 openbsd/arm64 freebsd/amd64 freebsd/arm64 darwin/arm64"
-BINARIES="ndxctl ndx-ipd ndx-relay ndx-netd"
+BINARIES="ndx-setup ndxctl ndx-ipd ndx-relay ndx-netd"
 VERSION_PKG="github.com/ndx-au/ndx-ip/internal/version.Version"
 
 usage() {
@@ -233,6 +233,10 @@ for target in $TARGET_LIST; do
 			cp "${REPO_ROOT}/${doc}" "${stage_dir}/${doc}"
 			chmod 0644 "${stage_dir}/${doc}"
 		fi
+	done
+	for license in "$REPO_ROOT"/setup/web/assets/fonts/*-OFL.txt; do
+		cp "$license" "$stage_dir/"
+		chmod 0644 "$stage_dir/${license##*/}"
 	done
 	chmod 0755 "$stage_dir"
 
