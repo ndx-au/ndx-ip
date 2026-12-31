@@ -110,7 +110,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		valid := s.token == "" && time.Now().Before(s.expires)
 		s.mu.Unlock()
 		if err != nil || !valid || !equal(c.Value, s.session) || !equal(r.Header.Get("X-Setup-CSRF"), s.csrf) {
-			http.Error(w, "Restart ndx-setup and use the new local link.", http.StatusUnauthorized)
+			http.Error(w, "Allow local cookies in your browser, then restart ndx-setup and use the new local link.", http.StatusUnauthorized)
 			return
 		}
 	}
@@ -129,7 +129,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.token = ""
 	s.expires = time.Now().Add(time.Hour)
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName, Value: s.session, Path: api, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 3600})
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName, Value: s.session, Path: api, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 3600})
 	respond(w, s.csrf)
 }
 
