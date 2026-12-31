@@ -104,6 +104,7 @@ type request struct {
 	Action, Invitation, Device string
 	Generation                 uint64
 	Last                       w.ID
+	StagedOnly                 bool
 }
 
 // delivery is separate from the local UI state and the issuer profile.

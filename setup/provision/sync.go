@@ -139,6 +139,12 @@ func (m *Manager) respond(srv *http.Server, pin [32]byte, ip netip.Addr, in requ
 		return out, errPrivate
 	}
 	if in.Generation == p.Generation && in.Last == p.Trust.Last {
+		if in.StagedOnly {
+			// A delayed watcher must not cost the reader an intermediate
+			// generation. Keep serving requests so revocations still arrive.
+			m.lastSeen = 0
+			return out, nil
+		}
 		m.lastSeen = m.now()
 		if p.Pending {
 			p.Pending = false
@@ -271,11 +277,12 @@ func (m *Manager) poll(ctx context.Context) {
 	m.resume()
 	p := m.p
 	needed := p.Role == "reader" && !m.unstaged && (p.Phase != "revoked" || p.Pending)
+	waiting := needed && p.Phase == "active" && !m.brokerCurrent()
 	m.mu.Unlock()
 	if !needed {
 		return
 	}
-	out, err := exchange(ctx, p, request{Action: "sync", Generation: p.Generation, Last: p.Trust.Last})
+	out, err := exchange(ctx, p, request{Action: "sync", Generation: p.Generation, Last: p.Trust.Last, StagedOnly: waiting})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.lock == nil || p.PeerKey != m.p.PeerKey || m.p.Generation != p.Generation || ctx.Err() != nil {
@@ -289,6 +296,9 @@ func (m *Manager) poll(ctx context.Context) {
 		return
 	}
 	m.lastSeen, m.message = m.now(), ""
+	if waiting && len(out.Bundle) == 0 {
+		m.message = "Restart the local broker to acknowledge the staged update."
+	}
 	if p.Phase == "revoked" && len(out.Bundle) == 0 {
 		p.Pending = false
 		if err = m.save(p); err != nil {

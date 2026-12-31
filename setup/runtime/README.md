@@ -63,6 +63,16 @@ misses an update, retry the pending generation. If a missed intermediate
 expires, re-enrol through a trusted operator. Never remove the broker pin
 or lower its generation to work around verification failures.
 
+An installed broker must save the current generation before the wizard
+can acknowledge it and proceed to another renewal. If the watcher stalls,
+restart that broker through setup, then check its generation.
+
+Removing the reader revokes its device and all its grants. Each wizard
+disables its local services when it receives the removal and checks that
+they stopped. An offline reader cannot acknowledge until it reconnects.
+If shutdown fails, use the commands shown in the warning and retry.
+A signed removal alone does not prove an old broker stopped.
+
 To inspect a failure, substitute the exact prefix shown in the preview.
 
 ```sh

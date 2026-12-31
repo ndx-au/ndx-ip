@@ -72,9 +72,54 @@ func newInstallation(profile, role string) (installation, error) {
 
 func control(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, systemctl, append([]string{"--user", "--no-ask-password", "--no-pager"}, args...)...)
-	if err := cmd.Run(); err != nil {
+	out, err := cmd.Output()
+	if err != nil {
 		return fmt.Errorf("systemctl --user %s failed, check the user session and unit logs", args[0])
 	}
+	if args[0] == "show" && strings.TrimSpace(string(out)) != "inactive" {
+		return errors.New("unit is not inactive")
+	}
+	return nil
+}
+
+const noServices = "No wizard services were installed on this device."
+
+func neverInstalled(dir string) bool {
+	for _, file := range []string{"enabled", "pin.json"} {
+		if _, err := os.Lstat(filepath.Join(dir, file)); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
+func (i installation) stop(ctx context.Context, r *Report) error {
+	if neverInstalled(i.dir) {
+		r.Message = noServices
+		return nil
+	}
+	// Stop the activation job too. A previously queued restart could
+	// otherwise bring the broker back after the path unit was disabled.
+	units := []string{i.watcher(), i.name + "-renew.service", i.primary()}
+	if i.owner {
+		units = append(units, i.helper())
+	}
+	disable := []string{"disable", "--now", i.watcher(), i.primary()}
+	stop := append([]string{"stop"}, units...)
+	failed := i.run(ctx, disable...) != nil
+	if i.run(ctx, stop...) != nil {
+		failed = true
+	}
+	for _, name := range units {
+		if i.run(ctx, "show", "--property=ActiveState", "--value", name) != nil {
+			failed = true
+		}
+	}
+	if failed {
+		return fmt.Errorf("could not verify shutdown. Access may still work. Run systemctl --user %s and systemctl --user %s, then retry", strings.Join(disable, " "), strings.Join(stop, " "))
+	}
+	r.Running, r.Reachable = false, false
+	r.Message = "Local wizard services are inactive and automatic startup is disabled."
 	return nil
 }
 

@@ -310,3 +310,55 @@ func TestRemovalDuringUnacknowledgedRenewal(t *testing.T) {
 		t.Fatal("still pending")
 	}
 }
+
+func TestRenewRequiresCurrentBrokerPins(t *testing.T) {
+	o, r := fresh(t), fresh(t)
+	manual(t, r)
+	pair := do(t, r, "join", invite(t, o))
+	do(t, o, "approve", Input{Code: pair.Code, Confirm: true})
+	r.poll(t.Context())
+	r.poll(t.Context())
+
+	setPin := func(m *Manager, mismatch bool) {
+		t.Helper()
+		dir := filepath.Join(m.dir, "runtime")
+		pin := decode[enrollment.Pin](t, dir, "staged-pin.json")
+		if mismatch {
+			pin.Last[0] ^= 1
+		}
+		if err := write(dir, "pin.json", pin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPin(o, false)
+	setPin(r, false)
+	do(t, o, "renew", confirmed)
+	r.poll(t.Context())
+	r.poll(t.Context())
+	if !o.Status().Pending || r.Status().Generation != 2 {
+		t.Fatal("reader acknowledged a staged update with a stale broker")
+	}
+	setPin(r, true)
+	r.poll(t.Context())
+	if !o.Status().Pending {
+		t.Fatal("reader acknowledged a different bundle at the same generation")
+	}
+	setPin(r, false)
+	r.poll(t.Context())
+	if o.Status().Pending {
+		t.Fatal("confirmed broker activation did not release the pending update")
+	}
+	reject(t, o, "renew", confirmed)
+	setPin(o, true)
+	reject(t, o, "renew", confirmed)
+	setPin(o, false)
+	do(t, o, "renew", confirmed)
+	r.poll(t.Context())
+	r.poll(t.Context())
+	do(t, o, "revoke", confirmed)
+	r.poll(t.Context())
+	r.poll(t.Context())
+	if r.Status().Phase != "revoked" || o.Status().Pending {
+		t.Fatal("stale broker blocked removal")
+	}
+}

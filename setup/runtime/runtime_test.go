@@ -312,3 +312,42 @@ func TestBrokerHandoff(t *testing.T) {
 		t.Fatal("stopped broker reported as running")
 	}
 }
+
+func TestStopRevoked(t *testing.T) {
+	for _, owner := range []bool{true, false} {
+		i := fixture(t, temporary(t), owner)
+		var log []string
+		i.run = func(_ context.Context, args ...string) error {
+			log = append(log, strings.Join(args, " "))
+			return nil
+		}
+		r := i.preview()
+		must(t, i.apply(t.Context(), "stop", "", &r))
+		if len(log) != 0 {
+			t.Fatal("uninstalled profile touched systemd")
+		}
+		must(t, i.install(t.Context()))
+		r = i.preview()
+		log = nil
+		for range 2 {
+			must(t, i.apply(t.Context(), "stop", "", &r))
+		}
+		if r.Running || r.Reachable || !slices.Contains(log, "disable --now "+i.watcher()+" "+i.primary()) {
+			t.Fatal("stop failed to disable units", r, log)
+		}
+		for name := range i.units() {
+			if !slices.Contains(log, "show --property=ActiveState --value "+name) {
+				t.Fatal("unchecked unit", name, log)
+			}
+		}
+		i.run = func(_ context.Context, args ...string) error {
+			if args[0] == "show" {
+				return errors.New("still active")
+			}
+			return nil
+		}
+		if err := i.apply(t.Context(), "stop", "", &r); err == nil || !strings.Contains(err.Error(), "systemctl --user") {
+			t.Fatal("unverified stop did not warn", err)
+		}
+	}
+}
