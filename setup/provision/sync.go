@@ -23,21 +23,29 @@ import (
 	"github.com/ndx-au/ndx-ip/enrollment"
 )
 
-func (m *Manager) invite(address string) error {
+func (m *Manager) invite(address string, port uint16) error {
 	ip, err := netip.ParseAddr(address)
 	if err != nil || !lan(ip) || (!ip.IsLoopback() && !slices.Contains(Addresses(), address)) {
 		return errors.New("choose a local private IPv4 LAN interface")
 	}
+	if port == 0 {
+		port = m.status().Port
+	}
+	if port < 1024 {
+		return errors.New("choose a TCP port between 1024 and 65535")
+	}
 	p := m.p
 	p.Address, p.Phase, p.InviteExpires = address, "inviting", m.now()+300
-	p.ControlKey, p.Endpoint = key(), netip.AddrPortFrom(ip, 0)
+	p.ControlKey, p.Endpoint = key(), netip.AddrPortFrom(ip, port)
 	if err = m.startServer(&p); err != nil {
 		return err
 	}
 	if err = m.save(p); err != nil {
 		m.stopServer()
+		return err
 	}
-	return err
+	m.message = ""
+	return nil
 }
 
 func (m *Manager) join(ctx context.Context, in Input) error {
@@ -81,7 +89,7 @@ func (m *Manager) clearInvitation() error {
 		m.p = profile{State: State{Phase: "empty"}}
 	} else {
 		s := m.p.State
-		p := profile{Issuer: m.p.Issuer, State: State{Role: "owner", Name: s.Name, Site: s.Site, Device: s.Device, DeviceID: s.DeviceID, Phase: "ready", RecoveryReady: true}}
+		p := profile{Issuer: m.p.Issuer, State: State{Role: "owner", Name: s.Name, Site: s.Site, Device: s.Device, DeviceID: s.DeviceID, Phase: "ready", RecoveryReady: true, Port: m.p.Endpoint.Port()}}
 		if err := m.save(p); err != nil {
 			return err
 		}
@@ -289,7 +297,7 @@ func (m *Manager) poll(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		m.message = "Open setup on the owner and check its LAN address to receive updates."
+		m.message = "Open setup on the owner and check its LAN address and TCP firewall rule for " + p.Endpoint.String() + " to receive updates."
 		if errors.Is(err, errInvite) {
 			m.message = "Pairing certificate missing or invalid. Restore the protected profile or re-enrol."
 		}

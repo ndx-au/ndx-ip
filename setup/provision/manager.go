@@ -29,6 +29,7 @@ type Input struct {
 	Site       string `json:"site"`
 	Device     string `json:"device"`
 	Address    string `json:"address"`
+	Port       uint16 `json:"port"`
 	Invitation string `json:"invitation"`
 	Code       string `json:"code"`
 	Confirm    bool   `json:"confirm"`
@@ -48,6 +49,8 @@ type State struct {
 	Code          string `json:"code"`
 	Phase         string `json:"phase"`
 	Address       string `json:"address"`
+	Port          uint16 `json:"port"`
+	ListenerReady bool   `json:"listenerReady"`
 	Generation    uint64 `json:"generation"`
 	Expires       uint64 `json:"expires"`
 	RecoveryReady bool   `json:"recoveryReady"`
@@ -58,8 +61,9 @@ type State struct {
 }
 
 const (
-	ownerPort  = 51820
-	readerPort = 51821
+	ownerPort   = 51820
+	readerPort  = 51821
+	pairingPort = 51822
 )
 
 var (
@@ -148,6 +152,17 @@ func (m *Manager) Status() State {
 func (m *Manager) status() State {
 	s := m.p.State
 	s.LastSeen, s.Message = m.lastSeen, m.message
+	// The saved endpoint is authoritative even for profiles created
+	// before the wizard offered a configurable port.
+	if m.p.Endpoint.IsValid() {
+		s.Port = m.p.Endpoint.Port()
+	} else if s.Phase == "ready" && s.Port == 0 {
+		s.Port = pairingPort
+	}
+	s.ListenerReady = m.server != nil
+	if !s.ListenerReady {
+		s.Invitation = ""
+	}
 	if s.Pending && m.now() >= s.Expires {
 		s.Message = "An unacknowledged bundle has expired. Check the reader's generation before recovery. Never reset a trust pin."
 	}
@@ -174,7 +189,7 @@ func (m *Manager) Do(ctx context.Context, action string, in Input) (State, error
 		p.RecoveryReady, p.Phase = true, "ready"
 		err = m.save(p)
 	case action == "invite" && p.Phase == "ready":
-		err = m.invite(in.Address)
+		err = m.invite(in.Address, in.Port)
 	case action == "join" && p.Phase == "empty" && in.Confirm:
 		err = m.join(ctx, in)
 	case action == "cancel" && (p.Phase == "inviting" || p.Phase == "verifying"):
