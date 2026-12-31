@@ -62,6 +62,9 @@ func (i installation) preview() Report {
 // Do performs the requested local operation. The caller must require explicit
 // consent before install or restart. Role and peerID come from the profile.
 func Do(ctx context.Context, action, dir, role, peerID string) (Report, error) {
+	if action == "stop" && neverInstalled(filepath.Join(dir, "runtime")) {
+		return Report{Message: noServices, Steps: []string{}}, nil
+	}
 	i, err := newInstallation(dir, role)
 	if err != nil {
 		return Report{Message: err.Error(), Steps: []string{}}, err
@@ -77,6 +80,11 @@ func Do(ctx context.Context, action, dir, role, peerID string) (Report, error) {
 }
 
 func (i installation) apply(ctx context.Context, action, peerID string, r *Report) error {
+	// A revoked device no longer has a usable endpoint or credentials.
+	// Shutdown must still work when checking or restarting would fail.
+	if action == "stop" {
+		return i.stop(ctx, r)
+	}
 	if action != "install" && !r.Installed {
 		return errors.New("install the user services first")
 	}

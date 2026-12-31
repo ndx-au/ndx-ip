@@ -197,6 +197,8 @@ func (m *Manager) Do(ctx context.Context, action string, in Input) (State, error
 		switch {
 		case p.Pending:
 			err = errors.New("waiting for the previous signed update to be acknowledged")
+		case m.unstaged || !m.brokerCurrent():
+			err = errors.New("restart the local broker with the current signed update before renewing")
 		case m.lastSeen == 0 || m.now() > m.lastSeen+15:
 			err = errors.New("open setup on the reader and wait for a sync before renewing")
 		default:

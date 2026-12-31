@@ -219,6 +219,30 @@ func (m *Manager) save(p profile) error {
 	return nil
 }
 
+// An uninstalled profile advances on its own verified history. Once the
+// broker has a trust floor it must consume each update before the wizard
+// replaces it, even after an interrupted install or a wizard restart.
+func (m *Manager) brokerCurrent() bool {
+	dir := filepath.Join(m.dir, "runtime")
+	path := filepath.Join(dir, "pin.json")
+	f, err := private(path, false)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err = os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		_, err = os.Lstat(filepath.Join(dir, "enabled"))
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var pin enrollment.Pin
+	data, err := io.ReadAll(io.LimitReader(f, 16<<20))
+	return err == nil && json.Unmarshal(data, &pin) == nil && !pin.Quarantined &&
+		pin.Network == m.p.Trust.Network && pin.Generation == m.p.Generation && pin.Last == m.p.Trust.Last
+}
+
 // pin.json belongs to ndx-netd. Never overwrite its independent trust floor.
 func (m *Manager) stage() error {
 	dir := filepath.Join(m.dir, "runtime")
