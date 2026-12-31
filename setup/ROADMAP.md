@@ -21,6 +21,21 @@ inspect staged service files and challenge false success with a stopped service.
 Require the UI contract, Stitch design handoff and independent evidence at the
 combined revision. Later milestones qualify these foundations in actual use.
 
+### Preview feedback · P00 reopened
+
+A remote preview surfaced four onboarding problems. Keep the original gate
+as historical evidence and address these before novice qualification.
+OpenBSD handoff moves forward from M9 at the operator's request.
+
+- [P00-S05](https://github.com/ndx-au/ndx-ip/issues/52) Keep pairing reachable through a predictable port. Depends on [P00-S04](https://github.com/ndx-au/ndx-ip/issues/50).
+- [P00-S06](https://github.com/ndx-au/ndx-ip/issues/53) Identify the recovery host and copy its directory. Depends on [P00-S04](https://github.com/ndx-au/ndx-ip/issues/50).
+- [P00-S07](https://github.com/ndx-au/ndx-ip/issues/54) Explain remote sign-in and missing one-time links. Depends on [P00-S04](https://github.com/ndx-au/ndx-ip/issues/50).
+- [P00-S08](https://github.com/ndx-au/ndx-ip/issues/55) Prepare a persistent OpenBSD service handoff. Depends on [P00-S04](https://github.com/ndx-au/ndx-ip/issues/50).
+
+P00-S08 also owns the combined rerun after P00-S05 through P00-S07.
+Independently repeat the original gate, verify port and login failure
+guidance and confirm the OpenBSD handoff cannot claim an unstarted service.
+
 ## Milestone gates
 
 | Milestone | Phase | Outcome and exit gate |
@@ -28,7 +43,7 @@ combined revision. Later milestones qualify these foundations in actual use.
 | M1 | P01 | Complete the offline sandbox, explain allow and deny outcomes, verify real profiles remain unchanged. |
 | M2 | P02 | Provision a recoverable authority in the wizard, resume after interruption with identical identity and verify backup recovery in isolation. |
 | M3 | P03 | Pair two physical Linux devices over a LAN, demonstrate scoped read and reverse denial, reject mismatched, replayed and expired invitations. |
-| M4 | P04 | Verify authorised systemd installation on both Linux hosts. Repeat a read after the wizard exits and again after reboot. |
+| M4 | P04 | Verify authorised systemd installation on both Linux hosts and separately verify the native OpenBSD rc.d handoff. Repeat a read after the wizard exits and again after reboot. |
 | M5 | P05 | Renew, interrupt and resume an update, demonstrate fail-closed expiry, reject rollback and remove a device. Show corrective guidance for missed generations. |
 | M6 | P06 | Release after all seven static targets build, security, accessibility and documentation checks pass and four of five novice users complete the timed PRD exercise. |
 | M7 | P07 | Provision a standalone Mode 1 directory, then enrol a device and verify managed access. |
