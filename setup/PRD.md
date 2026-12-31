@@ -10,7 +10,8 @@ retain the CLI and can use ndx-dash for advanced administration.
 ## First release
 
 1. **Explore.** Run a local binary. Open the authenticated URL locally or
-   through SSH forwarding. Learn offline using an isolated encrypted
+   through SSH forwarding. Explain how to get the complete one-time link
+   on the host running the wizard when opening a bare address. Learn offline using an isolated encrypted
    demonstration, a searchable glossary and an interactive diagram. Show
    steps for a successful read, a denied reverse request and removal of a
    device. Successful tests must reflect actual outcomes. Offer equivalent
@@ -19,14 +20,18 @@ retain the CLI and can use ndx-dash for advanced administration.
    managed deployments, with Mode 0 available in v1. Before creating keys,
    explain issuer custody, the 24-hour maximum signed bundle lifetime and
    the need to bring both wizards online to renew. Review the site, first
-   device and recovery plan. Guide independent storage of recovery material
+   device and recovery plan. Identify the host storing the encrypted
+   shares and provide a copyable directory path. Guide independent storage of recovery material
    and operational backups. Resume after interruption without regenerating
    existing identities or overwriting an unrelated network.
 3. **Join.** From another machine on the LAN, use a short-lived invitation.
+   Show the selected interface and editable TCP port (default 51822).
+   Keep existing paired endpoints. Explain firewall access and distinguish
+   a listening socket from a successful peer connection.
    Compare identities, explain key custody to the joining user and require
    owner approval of the exact reader-to-provider inventory grant. Provision
    the reader, test the encrypted read and demonstrate reverse denial.
-4. **Keep running.** Preview a Linux systemd installation. Require local
+4. **Keep running.** Preview the Linux systemd or OpenBSD rc.d handoff. Require local
    authorisation, then verify the broker and inventory service survive exit
    and reboot. Show what requires attention before expiry. Keep advanced
    policy management and historical analytics outside this tool.
@@ -36,8 +41,8 @@ retain the CLI and can use ndx-dash for advanced administration.
    observations and removal of all grants for a revoked device.
 
 The wizard and demo must build as static pure Go on all seven targets in
-the repository. Persistent installation initially targets Linux with
-systemd. Managed directories, unattended renewal, relay provisioning, high
+the repository. Persistent installation targets Linux with systemd and
+OpenBSD with rc.d. Native OpenBSD qualification belongs to P04. Managed directories, unattended renewal, relay provisioning, high
 availability and more service managers are later work. See the
 [architecture decision](docs/decisions/0001-local-induction.md).
 

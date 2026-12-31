@@ -5,13 +5,13 @@ SSH tunnel. The web shell, core explanations and diagrams work offline.
 
 | Screen | User action and visible outcome | Unavailable or invalid state |
 | --- | --- | --- |
-| Welcome | Explore, create, join or open an existing network. Resume a saved step. | Explain when there is no local profile. Expired sessions lead back to local launch instructions. |
+| Welcome | Explore, create, join or open an existing network. Resume a saved step. | Explain when there is no local profile. Explain missing links, failed authentication and expired sessions. Show remote forwarding guidance without displaying credentials. |
 | Learning centre | Search definitions and inspect examples, safe CLI equivalents and optional videos. Return to the originating step. | Clear a no-match query. Keep text available without media access. |
 | Sandbox | Advance a labelled temporary scenario. Inspect peers and a directed inventory grant, then observe read, reverse denial and revocation. | Display actual failure and retry. Reset only the practice session. |
 | Creation | Review purpose, network name, deployment choice, site and provider. Explain Mode 0 expiry. Show review and save boundaries. | Show supported name formats inline. Explain unavailable modes. Refuse overwrites. |
-| Recovery | Explain two-of-three custody and separate operational backups. Confirm user preparations. | Distinguish a declaration from verified recovery. Never display key contents. |
-| Pairing | Choose LAN interface, issue or enter invitation, compare identities and review direction of access. Owner approves or cancels. | Expiry, cancellation, mismatch or failed verification prevent completion. Offer a new invitation. |
-| Installation | Show planned privileged changes and service roles. Require local approval. Run checks and show observed results. | Give recovery steps for unavailable systemd, permission denial or inactive service. |
+| Recovery | Explain two-of-three custody and separate operational backups. Name the setup host and offer a copyable directory path with manual selection if clipboard access fails. Confirm user preparations. | Distinguish a declaration from verified recovery. Never display key contents. |
+| Pairing | Choose LAN interface and TCP port (default 51822), inspect listener and firewall guidance, issue or enter invitation, compare identities and review direction of access. Owner approves or cancels. | Expiry, cancellation, mismatch or failed verification prevent completion. Report bind conflicts and distinguish listener status from peer reachability. |
+| Installation | Show planned Linux systemd or OpenBSD rc.d changes and service roles. Require local approval. Run checks and show observed results. | Give recovery steps for unavailable service managers, permission denial or inactive service. |
 | Network overview | Inspect device enrolment, observed connection and time, generation, expiry, recovery and pending updates. Test, renew or review removal. | Label unknown or stale data. Confirm irreversible removal and all affected grants. Show corrective steps for an expired update. |
 
 Use backend state for identity, topology, generation, timestamps and test

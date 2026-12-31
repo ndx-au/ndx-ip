@@ -2,14 +2,14 @@
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
   "map": "map:setup",
-  "reconciled_at": "2026-12-31T10:01:41Z",
+  "reconciled_at": "2026-12-31T11:55:15Z",
   "roadmap_path": "setup/ROADMAP.md",
-  "roadmap_sha256": "8d949f65a53930b9538bfd23ba76618692e0043d5dd39bc6453a95c3c47be779",
+  "roadmap_sha256": "072660f002b821d17525bbad56295b0677f9173f7cc9533d8746c426fcaa2490",
   "phases": {
     "P00": {
       "milestone": "M0",
-      "status": "complete",
-      "complete": true,
+      "status": "in_progress",
+      "complete": false,
       "required_slices": [
         {
           "id": "P00-S01",
@@ -58,12 +58,50 @@
             "https://github.com/ndx-au/ndx-ip/issues/50#issuecomment-8250810947"
           ],
           "tested_revision": "b7f5710d735f43c36b41670cf638044cfc49d6b2"
+        },
+        {
+          "id": "P00-S05",
+          "issue_number": 52,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/52",
+          "evidence": [],
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T11:54:08Z"
+        },
+        {
+          "id": "P00-S06",
+          "issue_number": 53,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/53",
+          "evidence": [],
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T11:54:10Z"
+        },
+        {
+          "id": "P00-S07",
+          "issue_number": 54,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/54",
+          "evidence": [],
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T11:54:11Z"
+        },
+        {
+          "id": "P00-S08",
+          "issue_number": 55,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/55",
+          "evidence": [],
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T11:54:12Z"
         }
       ],
-      "combined_HEAD": "b7f5710d735f43c36b41670cf638044cfc49d6b2",
-      "integrated_evidence": [
-        "https://github.com/ndx-au/ndx-ip/issues/50#issuecomment-8250810947"
-      ]
+      "previous_gate": {
+        "combined_HEAD": "b7f5710d735f43c36b41670cf638044cfc49d6b2",
+        "integrated_evidence": [
+          "https://github.com/ndx-au/ndx-ip/issues/50#issuecomment-8250810947"
+        ]
+      }
     },
     "P01": {
       "milestone": "M1",
