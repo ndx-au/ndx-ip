@@ -37,12 +37,23 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout io.Writer) error {
-	// Neither the ephemeral demo child nor the inventory service may open
-	// the authority profile or launch a web server.
+	// Keep service processes and the demo child separate from the
+	// authority profile and the browser interface.
 	if len(args) > 0 {
 		switch args[0] {
 		case "demo":
 			return demo.Run(args[1:])
+		case "supervise":
+			fs := flag.NewFlagSet("supervise", flag.ContinueOnError)
+			dir := fs.String("runtime", "", "private runtime directory")
+			role := fs.String("role", "", "owner or reader")
+			if err := fs.Parse(args[1:]); err != nil {
+				return err
+			}
+			if !filepath.IsAbs(*dir) || (*role != "owner" && *role != "reader") || fs.NArg() != 0 {
+				return errors.New("usage: ndx-setup supervise -runtime /absolute/path/runtime -role owner|reader")
+			}
+			return services.Supervise(ctx, *dir, *role)
 		case "inventory":
 			fs := flag.NewFlagSet("inventory", flag.ContinueOnError)
 			socket := fs.String("socket", "", "private inventory socket path")
@@ -113,6 +124,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(ln) }()
 	fmt.Fprintln(os.Stderr, "Private one-time setup link (valid for 10 minutes). Press Ctrl+C to stop.")
+	if *noBrowser {
+		p := ln.Addr().(*net.TCPAddr).Port
+		fmt.Fprintf(os.Stderr, "For remote access, replace HOST with this machine and run ssh -N -L 127.0.0.1:%d:127.0.0.1:%d HOST on your workstation. Open the full link including # in one tab.\n", p, p)
+	}
 	fmt.Fprintln(stdout, launch)
 	if !*noBrowser {
 		openBrowser(launch)

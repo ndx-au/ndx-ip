@@ -56,9 +56,13 @@ export function join(){
       </form>`,'Reader')
 }
 
-function backup(dir){
+function backup(dir,host){
     return sheet('Prepare for recovery',`
-      <p>Your network is saved. Open this private directory on the owner’s computer:</p><code>${esc(dir)}/issuer</code>
+      <p>Your recovery files are on <strong id="recovery-host">${esc(host || 'the computer running ndx-setup')}</strong>. If you are using another computer, connect to the setup host first.</p>
+      <label>Private directory on the setup host
+        <input id="recovery-dir" class="mono" readonly spellcheck="false" value="${esc(dir)}/issuer" aria-describedby="copy-result">
+      </label>
+      <div class="actions"><button type="button" id="copy-dir">Copy path</button><small id="copy-result" role="status"></small></div>
       <ol>
         <li>Move <code>share-1.json.key</code>, <code>share-2.json.key</code> and <code>share-3.json.key</code> to three separate custodians.</li>
         <li>Store each encrypted <code>share-N.json</code> separately from its key. Any two pairs can recover the root.</li>
@@ -79,14 +83,23 @@ function pairing(p,addresses) {
       ${summary([['Network',p.name],['Provider',p.device],['Site',p.site]])}
       ${addresses?.length ? `<form class="stack" data-action="invite">
         <label>Local IPv4 address<select name="address" class="mono" required>${addresses.map(a=>`<option>${esc(a)}</option>`).join('')}</select></label>
-        ${tip('Once paired, this computer listens for authenticated updates while setup is running. Keep both LAN addresses stable.')}
+        <label>Pairing TCP port<input name="port" type="number" min="1024" max="65535" value="${p.port||51822}" required>
+          <small>Default 51822. Choose another port between 1024 and 65535 if it is in use.</small>
+        </label>
+        ${tip('Allow inbound TCP on the selected address and port from the reader only. Keep this rule for signed updates and use stable LAN addresses. Setup tests the local listener and leaves firewall settings unchanged.')}
         ${submit('Create invitation')}
       </form>` : warning('No private IPv4 interface found. Connect to the LAN and refresh this page.')}
       ${go('home','Finish later','plain')}`,'Owner · Pairing')
     const cancel = action('cancel','Cancel invitation','plain')
     const expiry = `<small>Invitation · <span id="invite-validity">${esc(expires(p.inviteExpires))}</span></small>`
+    if(p.phase==='inviting' && !p.listenerReady) return sheet('Waiting for the listener',`
+      ${message}
+      <p>The wizard is retrying the local connection to ${esc(p.address)} on TCP port ${p.port}. Check that the address is available or cancel and choose another port.</p>
+      ${expiry}${cancel}`,'Owner · Pairing')
     if(p.phase==='inviting') return sheet('Share the invitation',`
       ${message}
+      ${summary([['Local TCP listener',`Ready on ${p.address}:${p.port}`],['Reader connection','Waiting for first contact']])}
+      ${tip(`The local check passed. If the reader times out, check that the owner’s firewall allows TCP to <code>${esc(p.address)}:${p.port}</code> from the reader’s IP address. Keep the port open for signed updates.`)}
       <p>Open NDX-IP Setup on the other device. Choose <strong>Join a network</strong> and paste this invitation there. Keep both wizards running.</p>
       <label>One-time invitation<textarea id="invite" class="mono" readonly spellcheck="false">${esc(p.invitation)}</textarea></label>
       ${expiry}
@@ -112,18 +125,22 @@ function pairing(p,addresses) {
 
 function servicePanel(r,p,checked){
     const installed=r.installed
+    const bsd=r.manager==='rc.d'
+    const staged=bsd && r.staged
     const observed = checked ? date(checked) : 'No recent check'
-    const status = r.running ? 'Running at last check' : installed?'Installed · check required':'No installation detected'
+    const status = r.running ? 'Running at last check' : installed?'Installed · check required':staged?'Prepared · installation required':'No installation detected'
     return `
       <h2>Background services</h2>
       ${summary([['Local broker',status],['Last local check',observed],['Inventory read',r.reachable?'Verified at last check':'Unverified']])}
       ${r.message?tip(esc(r.message)):''}
-      <details ${installed?'':'open'}><summary>Installation plan · Linux with systemd</summary>
-        <ol>${(r.steps||[]).map(step=>`<li>${esc(step)}</li>`).join('')}</ol>
+      <details ${installed?'':'open'}><summary>Installation plan${bsd?' · OpenBSD rc.d':r.manager==='systemd'?' · Linux with systemd':''}</summary>
+        ${bsd?tip('Preparation only writes a local service script. Review and install it from an OpenBSD terminal, then check services here.'):''}
+        <ol>${(r.steps||[]).map(step=>`<li>${bsd?`<code>${esc(step)}</code>`:esc(step)}</li>`).join('')}</ol>
         <p>Install on both computers. Check the reader can still read inventory after closing and reopening the wizard, then repeat after reboot.</p>
       </details>
-      ${!r.supported ? warning('Installation requires a Linux systemd user session.') :
-       installed ? `<div class="actions">${action('test',p.role==='owner'?'Test reverse denial':'Test inventory read')}${action('check','Check services','')}${go('restart','Restart…','plain')}</div>` :
+      ${!r.supported ? warning('Use Linux with a systemd user session or OpenBSD with rc.d for persistent services.') :
+       installed || staged ? `<div class="actions">${action('test',p.role==='owner'?'Test reverse denial':'Test inventory read')}${action('check','Check services','')}${installed?go('restart','Restart…','plain'):''}</div>` :
+       bsd ? `<form class="stack" data-action="install">${confirm('I approve preparing the service files on this OpenBSD host.')}${submit('Prepare OpenBSD service')}</form>` :
        `<form class="stack" data-action="install">${confirm('I approve enabling these user services on this computer.')}${submit('Install and start services')}</form>`}
     `
 }
@@ -145,7 +162,7 @@ function confirmation(page,p) {
 
 export function overview(page,state,checked){
     const {dir,addresses,profile:p,runtime:r}=state
-    if(p.phase==='backup') return backup(dir)
+    if(p.phase==='backup') return backup(dir,state.host)
     if(['ready','inviting','verifying'].includes(p.phase)) return pairing(p,addresses)
     if(p.phase==='empty') return join()
     if(p.phase==='active' && page!=='open') return confirmation(page,p)
@@ -156,7 +173,7 @@ export function overview(page,state,checked){
       ${p.message?warning(esc(p.message)):''}
       ${topology(reader,provider,active?'Inventory grant':'Revoked',active)}
       <p>${active?'Enrolled · The arrow shows permission. Run a test from the reader to verify a connection.':'Device removed · The signed withdrawal covers every grant to this reader.'}</p>
-      ${summary([['This device',p.device],['Site',p.site],['Bundle generation',p.generation],['Bundle validity',expires(p.expires),'bundle-validity'],['Last wizard sync',p.lastSeen?date(p.lastSeen):'None observed','last-seen'],['Recovery',owner?(p.recoveryReady?'Preparation declared':'Incomplete'):'Managed by owner']])}
+      ${summary([['This device',p.device],['Site',p.site],['Update port',p.port?`TCP ${p.port}`:'Unknown'],['Bundle generation',p.generation],['Bundle validity',expires(p.expires),'bundle-validity'],['Last wizard sync',p.lastSeen?date(p.lastSeen):'None observed','last-seen'],['Recovery',owner?(p.recoveryReady?'Preparation declared':'Incomplete'):'Managed by owner']])}
       <details><summary>Device identities</summary>${summary([[esc(p.device),p.deviceID],[esc(p.peer),p.peerID]])}</details>
       ${p.pending?warning('Pending acknowledgement. Keep both wizards open to retry the signed update.'):''}
       <div id="bundle-expired" class="warning" ${expired?'':'hidden'}>The bundle has expired. Renew together. If an intermediate generation expired before delivery, arrange re-enrolment with the owner. Never reset a trust pin.</div>

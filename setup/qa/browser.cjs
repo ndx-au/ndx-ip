@@ -5,6 +5,7 @@
 const os = require('node:os'),
   path = require('node:path')
 const { chromium } = require('playwright')
+const net = require('node:net')
 const { spawn } = require('node:child_process')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -60,6 +61,28 @@ async function start(name, width) {
     }
   })
   p.setDefaultTimeout(12000)
+  if (name === 'owner') {
+    await p.goto(origin)
+    await p.getByRole('heading', { name: 'Open your one-time link' }).waitFor()
+    await p.locator('main summary').click()
+    await p.getByText(/ssh -N -L/).waitFor()
+    assert(!(await p.locator('main').textContent()).includes('cookies'))
+    await p.goto('about:blank')
+    await p.goto(origin + '/#bogus-login-attempt')
+    await p.getByRole('heading', { name: 'Link no longer valid' }).waitFor()
+    assert.equal(new URL(p.url()).hash, '')
+    assert(!(await p.locator('main').textContent()).includes('bogus-login-attempt'))
+    await p.goto('about:blank')
+  }
+  if (name === 'rejected-session') {
+    // Simulate a browser discarding Set-Cookie on a fresh sign-in.
+    await p.route('**/api/setup/v1/state', route => route.fulfill({status: 401, body: ''}))
+    await p.goto(url)
+    await p.getByRole('heading', { name: 'Session unavailable' }).waitFor()
+    await p.getByText(/Allow site cookies/).waitFor()
+    assert.equal(new URL(p.url()).hash, '')
+    return p
+  }
   await p.goto(url)
   await p.locator('[data-go=practice]').waitFor()
   assert.equal(new URL(p.url()).hash, '')
@@ -116,6 +139,9 @@ const overflow = async (p, s) => {
 }
 async function run() {
   browser = await chromium.launch({ headless: true })
+  const blocked = await start('rejected-session', 375)
+  await overflow(blocked, 'session help')
+  await stop(blocked)
   a = await start('owner', 1320)
   b = await start('reader', 375)
   log('unauthorized 401, foreign origin 403, consumed fragment replay 401, cookie alone 401')
@@ -156,6 +182,24 @@ async function run() {
   assert.equal((await status(a)).profile.phase, 'empty')
   await agree(a)
   await a.locator('form[data-action=backup]').waitFor()
+  const issuer = d + '/owner/issuer'
+  assert.equal(await a.locator('#recovery-host').innerText(), os.hostname())
+  assert.equal(await a.locator('#recovery-dir').inputValue(), issuer)
+  await a.bringToFront()
+  await a.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await button(a, 'Copy path')
+  await a.getByText('Path copied.').waitFor()
+  assert.equal(await a.evaluate(() => navigator.clipboard.readText()), issuer)
+  await a.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined })
+  })
+  await button(a, 'Copy path')
+  await a.getByText(/Path selected/).waitFor()
+  assert.equal(await a.evaluate(() => {
+    const field = document.activeElement
+    return field.value.slice(field.selectionStart, field.selectionEnd)
+  }), issuer)
+  log('missing and invalid login guidance, setup hostname, clipboard and manual selection')
   for (const file of [
     'root.ndx',
     'pin.json',
@@ -180,14 +224,24 @@ async function run() {
   )
   // The wizard offers private LAN addresses. Restrict the test to loopback,
   // which the provisioning API also accepts. Do not bind to the real LAN.
+  const reserved = net.createServer()
+  reserved.listen(0, '127.0.0.1')
+  await events.once(reserved, 'listening')
+  const port = reserved.address().port
+  await new Promise((resolve) => reserved.close(resolve))
   const select = a.locator('[name=address]')
   if (await select.count()) {
     await select.evaluate((s) => s.add(new Option('127.0.0.1', '127.0.0.1')))
     await select.selectOption('127.0.0.1')
+    assert.equal(await a.locator('[name=port]').inputValue(), '51822')
+    await fill(a, 'port', '1023')
+    await submit(a)
+    assert(await a.locator('input[name=port]:invalid').count())
+    await fill(a, 'port', String(port))
     await submit(a)
   } else {
     const st = await a.evaluate(
-      async () =>
+      async (port) =>
         (
           await fetch('/api/setup/v1/action/invite', {
             method: 'POST',
@@ -195,14 +249,17 @@ async function run() {
               'X-Setup-CSRF': sessionStorage.getItem('ndx.csrf'),
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ address: '127.0.0.1' }),
+            body: JSON.stringify({ address: '127.0.0.1', port }),
           })
         ).status,
+      port,
     )
     assert.equal(st, 200)
   }
   const invitation = await a.locator('#invite').inputValue()
-  log('loopback invitation issued')
+  await a.getByText(`Ready on 127.0.0.1:${port}`).waitFor()
+  assert.equal((await status(a)).profile.listenerReady, true)
+  log('loopback invitation issued and local TCP readiness verified')
   await go(b, 'join')
   await fill(b, 'invitation', invitation)
   await fill(b, 'device', 'laptop')
@@ -224,6 +281,19 @@ async function run() {
   log('wrong-code retry after reload')
   await b.getByText('Background services').waitFor()
   await overflow(b, 'active')
+  // Exercise platform-specific rendering with a synthetic report only.
+  const stages = await b.evaluate(async () => {
+    const { overview } = await import('/profile.js')
+    const state = { profile: { phase: 'active', role: 'reader', expires: 9999999999 },
+      runtime: { manager: 'rc.d', supported: true, steps: ['Check the staged script'] } }
+    const prepare = overview('open', state, 0)
+    state.runtime.staged = true
+    return [prepare, overview('open', state, 0)]
+  })
+  assert.match(stages[0], /Prepare OpenBSD service/)
+  assert.match(stages[1], /Prepared · installation required/)
+  assert.match(stages[1], /Check services/)
+  assert.doesNotMatch(stages[1], /Running at last check/)
   const p = (await until(a, (s) => s.profile.phase === 'active' && !s.profile.pending)).profile
   const q = await status(b)
   assert(!q.runtime.running && !q.runtime.reachable)
@@ -244,6 +314,9 @@ async function run() {
   await agree(replay)
   assert.equal((await refused).status(), 400)
   assert.equal((await status(replay)).profile.phase, 'empty')
+  await replay.context().clearCookies()
+  await replay.reload()
+  await replay.getByRole('heading', { name: 'Session ended' }).waitFor()
   await stop(replay)
   log('consumed invitation refused')
   await a.locator('[data-go=renew]').waitFor()

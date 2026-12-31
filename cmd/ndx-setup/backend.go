@@ -27,6 +27,7 @@ type backend struct {
 
 type state struct {
 	Profile   provision.State `json:"profile"`
+	Host      string          `json:"host"`
 	Addresses []string        `json:"addresses"`
 	Dir       string          `json:"dir"`
 	Runtime   runtime.Report  `json:"runtime"`
@@ -38,7 +39,8 @@ func (b *backend) State() any {
 	if p.Role == "owner" {
 		p.Code = ""
 	}
-	s := state{Profile: p, Dir: b.dir}
+	host, _ := os.Hostname()
+	s := state{Profile: p, Dir: b.dir, Host: host}
 	if p.Phase == "ready" {
 		s.Addresses = provision.Addresses()
 	}
@@ -47,7 +49,7 @@ func (b *backend) State() any {
 		// The reader may receive new signed state asynchronously. A previous
 		// probe says nothing about the service at that generation.
 		b.mu.Lock()
-		if p.Generation == b.generation && (p.Phase == "revoked" || p.Expires > uint64(time.Now().Unix()) && s.Runtime.Installed == b.report.Installed) {
+		if p.Generation == b.generation && (p.Phase == "revoked" || p.Expires > uint64(time.Now().Unix()) && s.Runtime.Installed == b.report.Installed && s.Runtime.Staged == b.report.Staged) {
 			s.Runtime = b.report
 		}
 		b.mu.Unlock()

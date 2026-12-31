@@ -110,7 +110,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		valid := s.token == "" && time.Now().Before(s.expires)
 		s.mu.Unlock()
 		if err != nil || !valid || !equal(c.Value, s.session) || !equal(r.Header.Get("X-Setup-CSRF"), s.csrf) {
-			http.Error(w, "Allow local cookies in your browser, then restart ndx-setup and use the new local link.", http.StatusUnauthorized)
+			http.Error(w, "An authenticated setup session is required.", http.StatusUnauthorized)
 			return
 		}
 	}

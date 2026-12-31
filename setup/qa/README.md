@@ -14,11 +14,15 @@ node setup/qa/browser.cjs "$TMPDIR/ndx-setup"
 ```
 
 The test starts two independent wizards with temporary profiles and opens
-desktop and narrow browser windows. It checks authentication, glossary
+desktop and narrow browser windows. It checks missing and invalid link
+guidance, rejected and ended sessions, hostname and recovery path copying,
+clipboard fallback, the pairing port and local listener readiness, glossary
 search, demo results, private recovery files, restart, pairing, renewal,
 removal and the stop action without installed services. A third wizard
 tries to reuse a consumed invitation. The script selects loopback for
-pairing and flags browser requests outside the wizard.
+pairing and flags browser requests outside the wizard. It simulates a
+fresh session rejection with HTTP 401 and checks rendering of a synthetic
+OpenBSD service plan without installing a service.
 
 A pass ends with `done` and exit status 0. It leaves host services alone.
 Use [the broker fixture](../runtime/README.md#local-verification-for-contributors)

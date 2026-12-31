@@ -38,7 +38,7 @@ function render(focus=true){
     }
 }
 
-async function request(path,body){
+async function request(path,body,freshLogin=false){
     const init={headers:{'X-Setup-CSRF':csrf || ''}}
     if(body!==undefined) {
         init.method='POST'
@@ -48,21 +48,30 @@ async function request(path,body){
     const response=await fetch(api+path,init)
     if(!response.ok){
         const message=await response.text()
-        if(response.status===401) disconnect(message)
+        if(response.status===401) {
+            if(!freshLogin) disconnect('Session ended','Your session expired or the wizard restarted. Get a new one-time link.')
+            else disconnect('Session unavailable','The link was accepted, but the browser could not keep the session. Allow site cookies and storage, then get a new link.')
+        }
         throw Error(message)
     }
     return response
 }
-function disconnect(message){
+function disconnect(title,message){
     expired=true
     csrf=null
-    sessionStorage.removeItem('ndx.csrf')
+    try { sessionStorage.removeItem('ndx.csrf') } catch {}
     document.querySelector('dialog').close()
-    main.innerHTML=`<div class="sheet card wrap"><h1>Local session unavailable</h1><p>${esc(message)}</p>
-        <p>Open the one-time address printed by ndx-setup. For a remote machine, forward the same port over SSH and use the exact address.</p></div>`
+    main.innerHTML=`<div class="sheet card wrap"><h1>${esc(title)}</h1><p>${esc(message)}</p>
+        <p>On the computer running <code>ndx-setup</code>, find the private link in the terminal that started it. Open the entire link, including the part after <code>#</code>. Keep it private.</p>
+        <p>Each link works once for ten minutes. Return to your original tab if you already signed in. Restart the wizard with the same profile for a new link.</p>
+        <details><summary>Connecting from a different computer?</summary>
+        <p>For SSH access, replace HOST with the setup computer and PORT with the port in its printed link. Run this on your workstation and leave it open.</p>
+        <code>ssh -N -L 127.0.0.1:PORT:127.0.0.1:PORT HOST</code>
+        <p>Then open the full printed link. If your administrator provides a private HTTPS address, request its complete sign-in link instead of using the bare address.</p></details></div>`
+    main.focus()
 }
 async function refresh(){
-    const previous=state.profile, serviceMessage=state.runtime.message, start=revision
+    const previous=state.profile, service=state.runtime, start=revision
     const next=await (await request('state')).json()
     if(busy || start!==revision) return
     state=next
@@ -71,7 +80,10 @@ async function refresh(){
         checked=0
         if(!['practice','home'].includes(page))page=p.phase==='empty'?'home':'open'
         render()
-    } else if(page==='open' && (deferred || p.pending!==previous.pending || p.message!==previous.message || next.runtime.message!==serviceMessage)){
+    } else if(page==='open' && (deferred || p.pending!==previous.pending ||
+            p.message!==previous.message || p.listenerReady!==previous.listenerReady ||
+            next.runtime.message!==service.message || next.runtime.installed!==service.installed ||
+            next.runtime.staged!==service.staged)){
         // Retry on the first poll after focus leaves the form, even if the
         // response is now identical to the last one.
         deferred=!!main.querySelector('form:focus-within')
@@ -138,6 +150,19 @@ document.addEventListener('click',async event=>{
     if(help) return showHelp(help)
     if(!state || busy || expired) return
     if(action) return mutate(action)
+    if(btn.id==='copy-dir'){
+        const field=main.querySelector('#recovery-dir')
+        const result=main.querySelector('#copy-result')
+        try {
+            await navigator.clipboard.writeText(field.value)
+            result.textContent='Path copied.'
+        } catch {
+            field.focus()
+            field.select()
+            result.textContent='Path selected. Use Ctrl+C, Command+C or your device’s Copy command.'
+        }
+        return
+    }
     if(btn.id==='copy'){
         const invite=main.querySelector('#invite')
         try {
@@ -172,6 +197,7 @@ main.addEventListener('submit',event=>{
         render()
     } else {
         const name=form.dataset.action
+        if(name==='invite') data.port=Number(data.port)
         if(name==='create') Object.assign(data,{name:draft.name,site:draft.site,device:draft.device})
         mutate(name,data)
     }
@@ -212,11 +238,18 @@ async function init(){
     try{
         if(fragment) {
             const res=await fetch(api+'session',{method:'POST',body:fragment})
-            if(!res.ok)throw Error(await res.text())
+            if(res.status===401) return disconnect('Link no longer valid','The link was used, has expired or is incomplete.')
+            if(!res.ok) return disconnect('Sign-in failed','Check the setup address and make sure your remote connection is configured correctly.')
             csrf=await res.json()
-            sessionStorage.setItem('ndx.csrf',csrf)
-        } else csrf=sessionStorage.getItem('ndx.csrf')
-        state=await (await request('state')).json()
+        }
+        try {
+            if(fragment) sessionStorage.setItem('ndx.csrf',csrf)
+            else csrf=sessionStorage.getItem('ndx.csrf')
+        } catch {
+            return disconnect('Browser storage unavailable','Allow site storage for this wizard, then sign in again.')
+        }
+        if(!csrf) return disconnect('Open your one-time link','This address is missing the private sign-in link.')
+        state=await (await request('state',undefined,!!fragment)).json()
         draftKey='ndx.draft.'+state.dir
         draft=JSON.parse(sessionStorage.getItem(draftKey)||'{}')
         render(false)
@@ -229,6 +262,8 @@ async function init(){
             setTimeout(poll,2500)
         }
         setTimeout(poll,2500)
-    }catch(e){disconnect(e.message)}
+    }catch{
+        if(!expired) disconnect('Could not open setup','Check that the wizard is running and your connection is available.')
+    }
 }
 init()
