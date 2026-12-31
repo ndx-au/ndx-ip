@@ -78,6 +78,7 @@ type profile struct {
 	// Trust advances only after verification. It never comes from a renewal.
 	Trust      enrollment.Pin
 	ControlKey []byte
+	OwnerCert  []byte `json:",omitempty"`
 	Endpoint   netip.AddrPort
 	ReaderIP   netip.Addr
 	PeerKey    [32]byte

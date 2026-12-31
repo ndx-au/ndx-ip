@@ -45,12 +45,12 @@ func (m *Manager) join(ctx context.Context, in Input) error {
 		return errName
 	}
 	invite := strings.TrimSpace(in.Invitation)
-	addr, pin, err := parseInvitation(invite)
+	addr, leaf, err := parseInvitation(invite)
 	if err != nil {
 		return err
 	}
-	p := profile{State: State{Role: "reader", Device: in.Device, Phase: "verifying", Address: addr.Addr().String()}, Endpoint: addr, PeerKey: pin, ControlKey: key()}
-	_, local, err := certificate(p.ControlKey)
+	p := profile{State: State{Role: "reader", Device: in.Device, Phase: "verifying", Address: addr.Addr().String()}, Endpoint: addr, PeerKey: sha256.Sum256(leaf.RawSubjectPublicKeyInfo), OwnerCert: leaf.Raw, ControlKey: key()}
+	_, local, err := certificate(p.ControlKey, netip.Addr{})
 	if err != nil {
 		return err
 	}
@@ -290,6 +290,9 @@ func (m *Manager) poll(ctx context.Context) {
 	}
 	if err != nil {
 		m.message = "Open setup on the owner and check its LAN address to receive updates."
+		if errors.Is(err, errInvite) {
+			m.message = "Pairing certificate missing or invalid. Restore the protected profile or re-enrol."
+		}
 		if p.Phase == "verifying" && m.now() >= p.InviteExpires {
 			m.message = "Invitation expired or cancelled. Confirm the owner has not approved this device before cancelling and trying again."
 		}

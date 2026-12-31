@@ -4,6 +4,7 @@ package provision
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -360,5 +361,71 @@ func TestRenewRequiresCurrentBrokerPins(t *testing.T) {
 	r.poll(t.Context())
 	if r.Status().Phase != "revoked" || o.Status().Pending {
 		t.Fatal("stale broker blocked removal")
+	}
+}
+
+func TestOwnerCertificateTrustAndRestart(t *testing.T) {
+	o, r := fresh(t), fresh(t)
+	in := invite(t, o)
+	addr, leaf, err := parseInvitation(in.Invitation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A modified address must fail the IP SAN check before any connection.
+	fields := strings.Split(in.Invitation, "/")
+	fields[1] = "127.0.0.2:51820"
+	if _, _, err := parseInvitation(strings.Join(fields, "/")); err == nil {
+		t.Fatal("accepted mismatched server address")
+	}
+	// Verify both trust checks independently. In the first case the key
+	// pin is correct but the configured root belongs to another owner.
+	alt, pin, err := certificate(key(), addr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := profile{Endpoint: addr, ControlKey: key(), OwnerCert: alt.Leaf.Raw, PeerKey: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
+	join := request{Action: "join", Device: "reader", Invitation: in.Invitation}
+	if _, err := exchange(t.Context(), p, join); err != errConnect {
+		t.Fatalf("wrong root with a matching key pin: %v", err)
+	}
+	p.PeerKey, p.OwnerCert = pin, leaf.Raw
+	if _, err := exchange(t.Context(), p, join); err != errConnect {
+		t.Fatalf("wrong key pin with a matching root: %v", err)
+	}
+	p.OwnerCert = nil
+	if _, err := exchange(t.Context(), p, join); err != errInvite {
+		t.Fatalf("missing certificate should require re-enrolment: %v", err)
+	}
+	o.Close()
+	o = openManager(t, o.dir)
+	pair := do(t, r, "join", in)
+	r.Close()
+	do(t, o, "approve", Input{Code: pair.Code, Confirm: true})
+	r = openManager(t, r.dir)
+	manual(t, r)
+	r.poll(t.Context())
+	if r.Status().Phase != "active" || !bytes.Equal(r.p.OwnerCert, leaf.Raw) {
+		t.Fatal("reader failed to resume with the original invitation certificate")
+	}
+}
+
+func TestLegacyPairPreservesProfile(t *testing.T) {
+	o := fresh(t)
+	invite(t, o)
+	o.Close()
+	dir := filepath.Join(o.dir, "issuer")
+	legacy := o.p
+	legacy.OwnerCert = nil
+	if err := write(dir, "profile.json", legacy); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t, dir, "profile.json")
+	m, err := New(o.dir)
+	if err == nil {
+		m.Close()
+		t.Fatal("replaced a missing trust anchor")
+	}
+	if !strings.Contains(err.Error(), "-dir") || !bytes.Equal(before, read(t, dir, "profile.json")) {
+		t.Fatal("missing recovery guidance or unexpected change to the old profile")
 	}
 }

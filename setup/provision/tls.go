@@ -25,7 +25,7 @@ import (
 	w "github.com/ndx-au/ndx-ip/core/wire"
 )
 
-// The invitation carries a direct address, an out-of-band TLS public key
+// The invitation carries a direct address, an out-of-band TLS certificate
 // pin and a random one-use bearer token. It is never sent as an HTTP URL.
 const (
 	protocol = "ndx-setup-v1"
@@ -49,14 +49,17 @@ func key() []byte {
 }
 
 // The control identity is independent of both inventory transport keys and
-// the customer's authority. The pinned key survives certificate renewal.
-func certificate(seed []byte) (tls.Certificate, [32]byte, error) {
+// the customer's authority. Keep the owner's certificate across restarts.
+func certificate(seed []byte, ip netip.Addr) (tls.Certificate, [32]byte, error) {
 	if len(seed) != ed25519.SeedSize {
 		return tls.Certificate{}, [32]byte{}, errPrivate
 	}
 	signer := ed25519.NewKeyFromSeed(seed)
 	now := time.Now()
 	template := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * 24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
+	if ip.IsValid() {
+		template.IPAddresses = []net.IP{ip.AsSlice()}
+	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, signer.Public(), signer)
 	if err != nil {
 		return tls.Certificate{}, [32]byte{}, err
@@ -68,30 +71,32 @@ func certificate(seed []byte) (tls.Certificate, [32]byte, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: signer, Leaf: leaf}, sha256.Sum256(leaf.RawSubjectPublicKeyInfo), nil
 }
 
-func invitation(endpoint netip.AddrPort, pin [32]byte) string {
-	return protocol + "/" + endpoint.String() + "/" + base64.RawURLEncoding.EncodeToString(pin[:]) + "/" + base64.RawURLEncoding.EncodeToString(key())
+func invitation(endpoint netip.AddrPort, der []byte) string {
+	return protocol + "/" + endpoint.String() + "/" + base64.RawURLEncoding.EncodeToString(der) + "/" + base64.RawURLEncoding.EncodeToString(key())
 }
 
-func parseInvitation(s string) (netip.AddrPort, [32]byte, error) {
-	var pin [32]byte
+func parseInvitation(s string) (netip.AddrPort, *x509.Certificate, error) {
 	v := strings.SplitN(s, "/", 4)
-	if len(v) != 4 || v[0] != protocol || len(s) > 160 {
-		return netip.AddrPort{}, pin, errInvite
+	if len(v) != 4 || v[0] != protocol || len(s) > 1024 {
+		return netip.AddrPort{}, nil, errInvite
 	}
 	addr, err := netip.ParseAddrPort(v[1])
 	if err != nil || !lan(addr.Addr()) || addr.Port() == 0 {
-		return netip.AddrPort{}, pin, errInvite
+		return netip.AddrPort{}, nil, errInvite
 	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(v[2])
-	if err != nil || len(b) != len(pin) {
-		return netip.AddrPort{}, pin, errInvite
+	if err != nil {
+		return netip.AddrPort{}, nil, errInvite
 	}
-	copy(pin[:], b)
+	leaf, err := x509.ParseCertificate(b)
+	if err != nil || leaf.IsCA || leaf.PublicKeyAlgorithm != x509.Ed25519 || leaf.VerifyHostname(addr.Addr().String()) != nil {
+		return netip.AddrPort{}, nil, errInvite
+	}
 	token, err := base64.RawURLEncoding.Strict().DecodeString(v[3])
 	if err != nil || len(token) != 32 {
-		return netip.AddrPort{}, pin, errInvite
+		return netip.AddrPort{}, nil, errInvite
 	}
-	return addr, pin, nil
+	return addr, leaf, nil
 }
 
 // The devices compare a fingerprint of the reader's TLS key in person.
@@ -119,14 +124,21 @@ type delivery struct {
 
 func exchange(ctx context.Context, p profile, in request) (delivery, error) {
 	var out delivery
-	cert, _, err := certificate(p.ControlKey)
+	cert, _, err := certificate(p.ControlKey, netip.Addr{})
 	if err != nil {
 		return out, err
 	}
-	// There is deliberately no public CA or DNS dependency. VerifyConnection
-	// pins the exact SPKI from the invitation on every TLS handshake.
+	// The invitation supplies the only trusted certificate. The standard
+	// verifier checks its validity and IP SAN before the exact key check.
+	leaf, err := x509.ParseCertificate(p.OwnerCert)
+	if err != nil {
+		return out, errInvite
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
 	conf := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert},
-		InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {
+		RootCAs: roots, ServerName: p.Endpoint.Addr().String(),
+		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) != 1 || sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo) != p.PeerKey {
 				return errInvite
 			}
@@ -165,17 +177,29 @@ func exchange(ctx context.Context, p profile, in request) (delivery, error) {
 }
 
 func (m *Manager) startServer(p *profile) error {
-	cert, pin, err := certificate(p.ControlKey)
-	if err != nil {
-		return err
+	if len(p.ControlKey) != ed25519.SeedSize {
+		return errPrivate
 	}
+	if p.Phase == "inviting" && p.Invitation == "" {
+		cert, _, err := certificate(p.ControlKey, p.Endpoint.Addr())
+		if err != nil {
+			return err
+		}
+		p.OwnerCert = cert.Leaf.Raw
+	}
+	leaf, err := x509.ParseCertificate(p.OwnerCert)
+	signer := ed25519.NewKeyFromSeed(p.ControlKey)
+	if err != nil || !signer.Public().(ed25519.PublicKey).Equal(leaf.PublicKey) || leaf.VerifyHostname(p.Endpoint.Addr().String()) != nil {
+		return errors.New("pairing certificate missing or invalid, restore the protected profile or re-enrol")
+	}
+	cert := tls.Certificate{Certificate: [][]byte{p.OwnerCert}, PrivateKey: signer, Leaf: leaf}
 	ln, err := net.Listen("tcp4", p.Endpoint.String())
 	if err != nil {
 		return errors.New("cannot open the selected LAN address, check the interface and port")
 	}
 	p.Endpoint = ln.Addr().(*net.TCPAddr).AddrPort()
 	if p.Phase == "inviting" && p.Invitation == "" {
-		p.Invitation = invitation(p.Endpoint, pin)
+		p.Invitation = invitation(p.Endpoint, p.OwnerCert)
 	}
 	srv := &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 8 * time.Second, IdleTimeout: 3 * time.Second, MaxHeaderBytes: 8192}
 	// TLS verifies possession of the presented client key. Before approval
