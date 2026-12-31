@@ -1,11 +1,65 @@
 # Keep your example network running
 
-This optional handoff uses the Linux systemd **user** manager. It starts
+This optional handoff uses [OpenBSD rc.d](#openbsd-rcd) or the [Linux systemd user manager](#linux-systemd). It starts
 the `ndx-netd` broker on each machine and a small example inventory service on
 the owner's machine. The example returns an empty list over an authorised
 read. It never scans your computer or lists real equipment.
 
-## Prepare both machines
+## OpenBSD rc.d
+
+Use these steps on each OpenBSD computer. A Linux peer can use the Linux
+steps below. The web wizard never runs as root or invokes a privilege tool.
+
+1. Use a non-root account and a private profile on local storage available at
+   boot. Keep trusted, stable copies of `ndx-setup` and `ndx-netd` together.
+   Keep the absolute profile path under 73 bytes. Use only ASCII letters,
+   digits, underscores, dots, hyphens and slashes in both paths.
+2. Complete pairing. Permit LAN traffic between the devices on UDP 51820
+   (owner) and 51821 (reader). Prepare services in the wizard on both hosts.
+   This creates a private script inside the profile's `runtime` directory.
+   Preparation creates the broker's initial trust pin, so finish setup before
+   renewing. Keep the private profile separate from the system script.
+3. Follow the generated instructions **on that OpenBSD host**. The name
+   starts with `ndx_setup_` and is specific to the absolute profile path.
+   Review the script, especially the executable, runtime path, role and
+   unprivileged `daemon_user`. Do not run it from the writable staging area.
+   Have the local administrator copy it into `/etc/rc.d` using the shown
+   `doas install` command. Never overwrite an unrelated script. Confirm
+   root ownership, mode 0555 and the displayed SHA-256 fingerprint of the
+   installed copy **before** invoking rcctl. Stop on any mismatch.
+4. Execute the displayed `doas rcctl enable` and `doas rcctl start`
+   commands. Verify with `doas rcctl check SERVICE`, substituting the
+   generated name. A copied script alone cannot confirm readiness.
+5. Select **Check services**. Setup verifies the supervisor, broker identity,
+   signed generation and, on the owner, the inventory socket. Test the
+   inventory read from the reader. The owner should deny reverse access.
+   Repeat after closing the wizards and again after reboot.
+
+OpenBSD runs a supervisor under the profile user's account, without a
+browser listener. Its child broker uses the device's runtime files.
+The owner's separate inventory process uses OpenBSD unveil to limit file
+access to its dedicated socket directory. This arrangement trusts other
+programs run under the same account. The supervisor watches for signed
+bundle replacement and restarts the children. Renew with both wizards open
+before expiry (at most 24 hours). If one broker restarts independently,
+restart the other peer too before testing the connection. If the supervisor
+exits, resolve the error and run `doas rcctl start SERVICE` locally. Preserve
+the broker pin and deliver signed generations in order.
+
+Removal records a persistent stop request, prevents supervisor startup
+and checks that the supervisor and its sockets have gone away. An offline
+device needs to receive the withdrawal first. Use `doas rcctl stop SERVICE`
+if still running, then `doas rcctl disable SERVICE` on each OpenBSD host.
+If shutdown cannot be verified, inspect the supervisor and child processes
+before retrying. Never reset the pin or delete the stop marker to reactivate
+a revoked profile.
+
+See the OpenBSD [rc.subr](https://man.openbsd.org/rc.subr.8) and
+[rcctl](https://man.openbsd.org/rcctl.8) manuals.
+
+## Linux systemd
+
+### Prepare Linux machines
 
 1. Use a non-root account with a working systemd user session. Run
    `systemctl --user status` to check. The owner needs support for filesystem
@@ -25,7 +79,7 @@ read. It never scans your computer or lists real equipment.
    With lingering disabled the user manager can stop after logout and wait
    until the next login to start.
 
-## Install and test
+### Install and test
 
 Read the installation preview and confirm on each machine, starting with
 the owner. Setup writes profile-specific units under the user's
@@ -53,7 +107,7 @@ You can close the wizard once the read succeeds. The units continue until
 stopped or the user manager exits. **Signed authorisation lasts at most
 24 hours** even when the processes remain up.
 
-## Renew and diagnose
+### Renew and diagnose
 
 Open both wizards and renew before expiry. A systemd path unit watches the
 signed bundle. A replacement triggers a broker restart, interrupting active
@@ -103,11 +157,16 @@ In an isolated build environment with a private temporary directory, run:
 
 ```sh
 CGO_ENABLED=0 go build -o "$TMPDIR/ndx-netd" ./cmd/ndx-netd
+CGO_ENABLED=0 go build -o "$TMPDIR/ndx-setup" ./cmd/ndx-setup
+NDX_SETUP_TEST_BINARY="$TMPDIR/ndx-setup" \
 NDX_VERIFY_UNITS=1 NDX_SETUP_TEST_NETD="$TMPDIR/ndx-netd" \
   CGO_ENABLED=0 go test -count=1 -v ./setup/runtime
 ```
 
-The opt-in Linux test runs two temporary brokers communicating over loopback
+The supervisor fixture starts the actual binaries over loopback and checks
+coordinated restarts, renewal, shutdown and refusal to restart a revoked
+profile. It bypasses root installation and does not exercise native rc.d.
+The opt-in Linux unit fixture runs two temporary brokers communicating over loopback
 and exercises an encrypted inventory read, reverse denial, stale generation,
 renewal, restart and a stopped broker. The unit check runs
 `systemd-analyze verify` on isolated files. Neither test installs services or

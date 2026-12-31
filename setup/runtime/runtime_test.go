@@ -145,7 +145,7 @@ func TestInventory(t *testing.T) {
 func startInventory(t *testing.T, socket string) {
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- Inventory(ctx, socket) }()
+	go func() { done <- inventoryServer(ctx, socket) }()
 	t.Cleanup(func() { stop(); must(t, <-done) })
 	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
 		if _, err := os.Stat(socket); err == nil {

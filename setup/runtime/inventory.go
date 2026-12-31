@@ -20,6 +20,13 @@ var inventoryRoute = phc.Service{Name: "inventory", Action: "read", Consequence:
 // Inventory serves a single read-only example over a private, UID-checked
 // socket. It requires neither network credentials nor the provisioning profile.
 func Inventory(ctx context.Context, socket string) error {
+	if err := sandboxInventory(socket); err != nil {
+		return err
+	}
+	return inventoryServer(ctx, socket)
+}
+
+func inventoryServer(ctx context.Context, socket string) error {
 	ln, err := broker.ListenUnix(socket, os.Geteuid())
 	if err != nil {
 		return fmt.Errorf("open inventory socket: %w", err)
