@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import {esc} from './ui.js'
+import {date, esc, expires} from './ui.js'
 import {practice, showHelp, welcome} from './learn.js'
 import {create, join, overview} from './profile.js'
 
@@ -8,7 +8,7 @@ const notice=document.querySelector('#notice')
 const progress=document.querySelector('#progress')
 const api='/api/setup/v1/'
 let state, csrf, page='home', stage='idle', busy=false, expired=false
-let draft={}, draftKey, revision=0, checked=0
+let draft={}, draftKey, revision=0, checked=0, deferred=false
 const wizardPages=['create','devices','review']
 const practiceActions=['practice','advance','reset']
 
@@ -25,6 +25,7 @@ function error(message){
 
 function render(focus=true){
     if(expired) return
+    deferred=false
     const p=state.profile
     if(page==='home') main.innerHTML=welcome(p,draft.step)
     else if(page==='practice') main.innerHTML=practice(stage)
@@ -70,13 +71,24 @@ async function refresh(){
         checked=0
         if(!['practice','home'].includes(page))page=p.phase==='empty'?'home':'open'
         render()
-    } else if(page==='open' && (p.pending!==previous.pending || p.message!==previous.message || next.runtime.message!==serviceMessage)){
-        if(!main.querySelector('form:focus-within')) render(false)
+    } else if(page==='open' && (deferred || p.pending!==previous.pending || p.message!==previous.message || next.runtime.message!==serviceMessage)){
+        // Retry on the first poll after focus leaves the form, even if the
+        // response is now identical to the last one.
+        deferred=!!main.querySelector('form:focus-within')
+        if(!deferred) render(false)
     }
-    // Update timestamps without replacing form fields or changing focus.
+    // Remaining time changes even when the profile is unchanged. Keep typed
+    // verification codes and confirmation checkboxes intact while updating it.
     if(page==='open') {
         const seen=main.querySelector('#last-seen')
-        if(seen && p.lastSeen)seen.textContent=new Date(p.lastSeen*1000).toLocaleString([], {dateStyle:'medium',timeStyle:'long'})
+        if(seen) seen.textContent=p.lastSeen?date(p.lastSeen):'None observed'
+        const invite=main.querySelector('#invite-validity')
+        if(invite) invite.textContent=expires(p.inviteExpires)
+        const bundle=main.querySelector('#bundle-validity')
+        if(bundle) {
+            bundle.textContent=expires(p.expires)
+            main.querySelector('#bundle-expired').hidden=p.expires*1000>Date.now()
+        }
     }
 }
 

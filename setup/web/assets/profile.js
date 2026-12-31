@@ -84,7 +84,7 @@ function pairing(p,addresses) {
       </form>` : warning('No private IPv4 interface found. Connect to the LAN and refresh this page.')}
       ${go('home','Finish later','plain')}`,'Owner · Pairing')
     const cancel = action('cancel','Cancel invitation','plain')
-    const expiry = `<small>Invitation · ${esc(expires(p.inviteExpires))}</small>`
+    const expiry = `<small>Invitation · <span id="invite-validity">${esc(expires(p.inviteExpires))}</span></small>`
     if(p.phase==='inviting') return sheet('Share the invitation',`
       ${message}
       <p>Open NDX-IP Setup on the other device. Choose <strong>Join a network</strong> and paste this invitation there. Keep both wizards running.</p>
@@ -156,10 +156,10 @@ export function overview(page,state,checked){
       ${p.message?warning(esc(p.message)):''}
       ${topology(reader,provider,active?'Inventory grant':'Revoked',active)}
       <p>${active?'Enrolled · The arrow shows permission. Run a test from the reader to verify a connection.':'Device removed · The signed withdrawal covers every grant to this reader.'}</p>
-      ${summary([['This device',p.device],['Site',p.site],['Bundle generation',p.generation],['Bundle validity',expires(p.expires)],['Last wizard sync',p.lastSeen?date(p.lastSeen):'None observed','last-seen'],['Recovery',owner?(p.recoveryReady?'Preparation declared':'Incomplete'):'Managed by owner']])}
+      ${summary([['This device',p.device],['Site',p.site],['Bundle generation',p.generation],['Bundle validity',expires(p.expires),'bundle-validity'],['Last wizard sync',p.lastSeen?date(p.lastSeen):'None observed','last-seen'],['Recovery',owner?(p.recoveryReady?'Preparation declared':'Incomplete'):'Managed by owner']])}
       <details><summary>Device identities</summary>${summary([[esc(p.device),p.deviceID],[esc(p.peer),p.peerID]])}</details>
       ${p.pending?warning('Pending acknowledgement. Keep both wizards open to retry the signed update.'):''}
-      ${expired?warning('The bundle has expired. Renew together. If an intermediate generation expired before delivery, arrange re-enrolment with the owner. Never reset a trust pin.'):''}
+      <div id="bundle-expired" class="warning" ${expired?'':'hidden'}>The bundle has expired. Renew together. If an intermediate generation expired before delivery, arrange re-enrolment with the owner. Never reset a trust pin.</div>
       ${active?tip(`Open both wizards to renew the ${term('Bundle','signed bundle')} before expiry. Keep a separate encrypted backup after each change.`):''}
       ${active&&owner?`<div class="actions">${p.pending?'':go('renew','Renew bundle…','')}${go('revoke','Remove device…','danger')}</div>`:''}
       ${active?'<hr>'+servicePanel(r,p,checked):`
