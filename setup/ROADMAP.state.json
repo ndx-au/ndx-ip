@@ -1,0 +1,107 @@
+{
+  "schema_version": "1.0",
+  "repository": "ndx-au/ndx-ip",
+  "map": "map:setup",
+  "reconciled_at": "2026-12-31T09:31:46Z",
+  "roadmap_path": "setup/ROADMAP.md",
+  "roadmap_sha256": "8d949f65a53930b9538bfd23ba76618692e0043d5dd39bc6453a95c3c47be779",
+  "phases": {
+    "P00": {
+      "milestone": "M0",
+      "status": "in_progress",
+      "complete": false,
+      "required_slices": [
+        {
+          "id": "P00-S01",
+          "issue_number": 47,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/47",
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T09:30:52Z",
+          "evidence": []
+        },
+        {
+          "id": "P00-S02",
+          "issue_number": 48,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/48",
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T09:30:54Z",
+          "evidence": []
+        },
+        {
+          "id": "P00-S03",
+          "issue_number": 49,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/49",
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T09:30:55Z",
+          "evidence": []
+        },
+        {
+          "id": "P00-S04",
+          "issue_number": 50,
+          "issue_url": "https://github.com/ndx-au/ndx-ip/issues/50",
+          "state": "OPEN",
+          "state_reason": null,
+          "updated_at": "2026-12-31T09:30:56Z",
+          "evidence": []
+        }
+      ]
+    },
+    "P01": {
+      "milestone": "M1",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P02": {
+      "milestone": "M2",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P03": {
+      "milestone": "M3",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P04": {
+      "milestone": "M4",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P05": {
+      "milestone": "M5",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P06": {
+      "milestone": "M6",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P07": {
+      "milestone": "M7",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P08": {
+      "milestone": "M8",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    },
+    "P09": {
+      "milestone": "M9",
+      "status": "unplanned",
+      "complete": false,
+      "required_slices": []
+    }
+  }
+}
