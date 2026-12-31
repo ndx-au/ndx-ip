@@ -17,6 +17,7 @@ import (
 	"github.com/ndx-au/ndx-ip/core/crypto"
 	w "github.com/ndx-au/ndx-ip/core/wire"
 	"github.com/ndx-au/ndx-ip/enrollment"
+	"github.com/ndx-au/ndx-ip/internal/demo"
 	"github.com/ndx-au/ndx-ip/internal/version"
 )
 
@@ -143,7 +144,7 @@ func runAt(args []string, now uint64, persist func(string, any) error) error {
 	}
 	a := flags.Args()
 	if len(a) > 0 && a[0] == "demo" {
-		return demo(a[1:])
+		return demo.Run(a[1:])
 	}
 	if len(a) == 0 {
 		return errors.New(usage)

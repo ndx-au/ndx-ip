@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+// Package demo runs the two-process, ephemeral NDX-IP practice network.
+package demo
 
 import (
 	"bufio"
@@ -40,15 +41,24 @@ func hasCode(err error, code w.Code) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
-func demo(args []string) error {
+// Run dispatches the CLI command, including its private child process.
+func Run(args []string) error {
 	if len(args) == 1 && args[0] == "--client" {
 		return demoClient()
 	}
 	pipes := len(args) == 1 && args[0] == "--pipes"
 	if len(args) > 0 && !pipes {
-		return errors.New(usage)
+		return errors.New("usage: demo [--pipes]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return Practice(ctx, pipes, func(string) error { return nil })
+}
+
+// Practice stops at each verified checkpoint until advance returns. All secret
+// material is confined to memory and the inherited child process pipes.
+func Practice(parent context.Context, pipes bool, advance func(stage string) error) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	now := uint64(time.Now().Unix())
 	n, err := enrollment.Init(now)
@@ -64,6 +74,9 @@ func demo(args []string) error {
 		ids = append(ids, w.ID(id))
 	}
 	client, server := ids[0], ids[1]
+	if err = advance("enrolled"); err != nil {
+		return err
+	}
 	if err = n.Grant("reader", "provider", now); err != nil {
 		return err
 	}
@@ -104,8 +117,14 @@ func demo(args []string) error {
 	if len(peers) != 1 || peers[0].Device != client {
 		return errors.New("unexpected peer set")
 	}
+	if err = advance("granted"); err != nil {
+		return err
+	}
 	if _, _, err = engine.Dial(ctx, inventory(client)); !hasCode(err, w.DENIED) {
 		return errors.New("reverse direction accepted")
+	}
+	if err = advance("denied"); err != nil {
+		return err
 	}
 	l, err := engine.Listen(inventory(server))
 	if err != nil {
@@ -152,6 +171,9 @@ func demo(args []string) error {
 	}
 	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
 		return fmt.Errorf("client RPC failed: %v", err)
+	}
+	if err = advance("connected"); err != nil {
+		return err
 	}
 	if err = n.Revoke(client); err != nil {
 		return err
