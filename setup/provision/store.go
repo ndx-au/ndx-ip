@@ -192,6 +192,11 @@ func (m *Manager) load() error {
 			(p.Generation > 0 && (p.Trust.Generation != p.Generation || len(p.Bundle) == 0 || p.Local.DeviceID != p.DeviceID)) {
 			return errors.New("invalid setup profile, recover from a trusted operational backup")
 		}
+		// Earlier preview profiles carried only a key hash. Do not guess
+		// a new trust anchor or rewrite their runtime during migration.
+		if p.Endpoint.IsValid() && len(p.OwnerCert) == 0 {
+			return errors.New("this preview profile lacks the owner certificate. Preserve its files and start both devices with new -dir paths to pair again")
+		}
 		m.p = p
 	}
 	if m.p.Generation == 0 {
