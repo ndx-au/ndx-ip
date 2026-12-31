@@ -74,7 +74,7 @@ func login(t *testing.T, s *Server, link string) session {
 	a := session{s: s}
 	w := a.check(t, a.request("POST", api+"session", u.Fragment), 200)
 	a.cookie = w.Result().Cookies()[0]
-	if !a.cookie.HttpOnly || a.cookie.SameSite != http.SameSiteStrictMode || a.cookie.Path != api {
+	if !a.cookie.Secure || !a.cookie.HttpOnly || a.cookie.SameSite != http.SameSiteStrictMode || a.cookie.Path != api {
 		t.Fatal("session cookie lacks protection")
 	}
 	if err = json.Unmarshal(w.Body.Bytes(), &a.csrf); err != nil || a.csrf == "" {
