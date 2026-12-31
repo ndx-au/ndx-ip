@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ndx-au/ndx-ip/internal/version"
+	"github.com/ndx-au/ndx-ip/setup/provision"
 )
 
 func TestCommandsDoNotOpenAuthority(t *testing.T) {
@@ -116,4 +117,49 @@ func TestWizard(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Exercise the automatic shutdown hook without allowing a systemd operation.
+// Neither profile has an installation marker or a broker pin.
+func TestRemovalWithoutInstalledServices(t *testing.T) {
+	newBackend := func() *backend {
+		dir := filepath.Join(t.TempDir(), "profile")
+		manager, err := provision.New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(manager.Close)
+		return &backend{dir: dir, manager: manager}
+	}
+	owner, reader := newBackend(), newBackend()
+	do := func(b *backend, action, data string) provision.State {
+		t.Helper()
+		if err := b.Do(t.Context(), action, json.RawMessage(data)); err != nil {
+			t.Fatal(action, err)
+		}
+		return b.State().(state).Profile
+	}
+	do(owner, "create", `{"name":"test","device":"owner","site":"home","confirm":true}`)
+	do(owner, "backup", `{"confirm":true}`)
+	invitation := do(owner, "invite", `{"address":"127.0.0.1"}`).Invitation
+	code := do(reader, "join", `{"device":"reader","invitation":"`+invitation+`","confirm":true}`).Code
+	if code == "" || owner.State().(state).Profile.Code != "" {
+		t.Fatal("verification code must be obtained from reader")
+	}
+	do(owner, "approve", `{"code":"`+code+`","confirm":true}`)
+	if owner.Do(t.Context(), "stop", json.RawMessage(`{"confirm":true}`)) == nil {
+		t.Fatal("accepted stop before withdrawal")
+	}
+	do(owner, "revoke", `{"confirm":true}`)
+	stopCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	owner.watchRemoval(stopCtx)
+	s := owner.State().(state)
+	if s.Profile.Phase != "revoked" || s.Runtime.Running || s.Runtime.Reachable || !strings.Contains(s.Runtime.Message, "No wizard services") {
+		t.Fatal("missing automatic shutdown result")
+	}
+	if owner.Do(t.Context(), "stop", json.RawMessage(`{}`)) == nil {
+		t.Fatal("accepted unconfirmed stop retry")
+	}
+	do(owner, "stop", `{"confirm":true}`)
 }

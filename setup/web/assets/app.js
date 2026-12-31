@@ -104,7 +104,7 @@ async function mutate(name,body={}){
         render()
     } catch(e){
         if(!expired)error(e.message)
-        if(['install','check','test','restart'].includes(name)){
+        if(['install','check','test','restart','stop'].includes(name)){
             checked=0
             try {
                 state=await (await request('state')).json()

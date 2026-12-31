@@ -111,13 +111,17 @@ func (b *backend) watchRemoval(ctx context.Context) {
 	defer tick.Stop()
 	for {
 		if b.manager.Status().Phase == "revoked" {
-			_ = b.service(ctx, "stop")
-			return
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return
+			if b.manager.Status().Phase != "revoked" {
+				return
+			}
 		case <-tick.C:
 		}
 	}
+	// Ctrl+C must not cancel shutdown of the revoked broker. The runtime
+	// enforces its own timeout and records a message if stopping fails.
+	_ = b.service(context.WithoutCancel(ctx), "stop")
 }

@@ -93,7 +93,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	defer manager.Close()
 	b := &backend{dir: path, manager: manager}
-	watchCtx, cancelWatch := context.WithCancel(ctx)
+	// Drain in-flight wizard actions before the final removal check.
+	watchCtx, cancelWatch := context.WithCancel(context.WithoutCancel(ctx))
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
