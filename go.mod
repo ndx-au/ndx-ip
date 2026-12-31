@@ -5,7 +5,7 @@ go 1.27.1
 require (
 	github.com/coder/websocket v1.8.17
 	github.com/fxamacker/cbor/v2 v2.10.0
-	github.com/miekg/dns v1.1.74
+	github.com/miekg/dns v1.1.75
 	go.etcd.io/bbolt v1.5.1
 	go.etcd.io/raft/v3 v3.7.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
