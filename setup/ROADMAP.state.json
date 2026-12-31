@@ -2,14 +2,14 @@
   "schema_version": "1.0",
   "repository": "ndx-au/ndx-ip",
   "map": "map:setup",
-  "reconciled_at": "2026-12-31T11:55:15Z",
+  "reconciled_at": "2026-12-31T12:11:29Z",
   "roadmap_path": "setup/ROADMAP.md",
   "roadmap_sha256": "072660f002b821d17525bbad56295b0677f9173f7cc9533d8746c426fcaa2490",
   "phases": {
     "P00": {
       "milestone": "M0",
-      "status": "in_progress",
-      "complete": false,
+      "status": "complete",
+      "complete": true,
       "required_slices": [
         {
           "id": "P00-S01",
@@ -63,37 +63,49 @@
           "id": "P00-S05",
           "issue_number": 52,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/52",
-          "evidence": [],
-          "state": "OPEN",
-          "state_reason": null,
-          "updated_at": "2026-12-31T11:54:08Z"
+          "evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/52#issuecomment-8253605498"
+          ],
+          "state": "CLOSED",
+          "state_reason": "COMPLETED",
+          "updated_at": "2026-12-31T12:11:05Z",
+          "tested_revision": "cc20b75ec182a0336f3cac197ab8e0b9ff129dca"
         },
         {
           "id": "P00-S06",
           "issue_number": 53,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/53",
-          "evidence": [],
-          "state": "OPEN",
-          "state_reason": null,
-          "updated_at": "2026-12-31T11:54:10Z"
+          "evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/53#issuecomment-8253607139"
+          ],
+          "state": "CLOSED",
+          "state_reason": "COMPLETED",
+          "updated_at": "2026-12-31T12:11:09Z",
+          "tested_revision": "cc20b75ec182a0336f3cac197ab8e0b9ff129dca"
         },
         {
           "id": "P00-S07",
           "issue_number": 54,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/54",
-          "evidence": [],
-          "state": "OPEN",
-          "state_reason": null,
-          "updated_at": "2026-12-31T11:54:11Z"
+          "evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/54#issuecomment-8253608744"
+          ],
+          "state": "CLOSED",
+          "state_reason": "COMPLETED",
+          "updated_at": "2026-12-31T12:11:14Z",
+          "tested_revision": "cc20b75ec182a0336f3cac197ab8e0b9ff129dca"
         },
         {
           "id": "P00-S08",
           "issue_number": 55,
           "issue_url": "https://github.com/ndx-au/ndx-ip/issues/55",
-          "evidence": [],
-          "state": "OPEN",
-          "state_reason": null,
-          "updated_at": "2026-12-31T11:54:12Z"
+          "evidence": [
+            "https://github.com/ndx-au/ndx-ip/issues/55#issuecomment-8253610513"
+          ],
+          "state": "CLOSED",
+          "state_reason": "COMPLETED",
+          "updated_at": "2026-12-31T12:11:18Z",
+          "tested_revision": "cc20b75ec182a0336f3cac197ab8e0b9ff129dca"
         }
       ],
       "previous_gate": {
@@ -101,7 +113,11 @@
         "integrated_evidence": [
           "https://github.com/ndx-au/ndx-ip/issues/50#issuecomment-8250810947"
         ]
-      }
+      },
+      "combined_HEAD": "cc20b75ec182a0336f3cac197ab8e0b9ff129dca",
+      "integrated_evidence": [
+        "https://github.com/ndx-au/ndx-ip/issues/55#issuecomment-8253610513"
+      ]
     },
     "P01": {
       "milestone": "M1",
