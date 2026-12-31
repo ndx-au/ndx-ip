@@ -58,7 +58,7 @@ jobs:
           cp "${out1}"/ndx-ip_*.tar.gz "${out1}/SHA256SUMS" "${RUNNER_TEMP}/release-dist/"
           rm -rf "$out1" "$out2"
       - name: Upload verified release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ndx-ip-release-${{ steps.meta.outputs.version }}
           path: ${{ runner.temp }}/release-dist/*
@@ -75,7 +75,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download verified release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ndx-ip-release-${{ github.ref_name }}
           path: ${{ runner.temp }}/release-dist
