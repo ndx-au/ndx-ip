@@ -12,10 +12,21 @@ coverage.txt
 
 # Local editor and OS files
 .DS_Store
+Thumbs.db
 *.swp
 *.swo
 .idea/
 .vscode/
+
+qa-skill-feedback-*.md
+
+# Ephemeral agent coordination scratch (see AGENTS.md)
+/.chat/
+/.alchat-cursor-*.json
+
+# Python bytecode caches (leave *.pyd C-extension modules unignored)
+__pycache__/
+*.pyc
 
 # Local test artifacts and keys (never commit)
 *.key
