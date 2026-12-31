@@ -23,15 +23,15 @@ import (
 const systemctl = "/usr/bin/systemctl"
 
 type installation struct {
-	dir, unitDir, setup, netd, name string
-	owner                           bool
-	run                             func(context.Context, ...string) error
+	dir, unitDir, setup, netd, name, rcUser string
+	owner                                   bool
+	run                                     func(context.Context, ...string) error
 }
 
 func newInstallation(profile, role string) (installation, error) {
 	var i installation
-	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
-		return i, errors.New("use a non-root Linux account with a systemd user session for background services")
+	if (runtime.GOOS != "linux" && runtime.GOOS != "openbsd") || os.Geteuid() == 0 {
+		return i, errors.New("use a non-root OpenBSD account or a Linux account with a systemd user session for background services")
 	}
 	if role != "owner" && role != "reader" {
 		return i, errors.New("pair a device before installing services")
@@ -63,6 +63,9 @@ func newInstallation(profile, role string) (installation, error) {
 	// ListenUnix also creates a temporary socket in the same directory.
 	if len(i.dir) > 80 {
 		return i, errors.New("use a shorter profile path for Unix sockets (72 bytes maximum)")
+	}
+	if runtime.GOOS == "openbsd" {
+		return i.forOpenBSD()
 	}
 	if !executable(systemctl) {
 		return i, errors.New("systemctl is unavailable on this host")
@@ -209,16 +212,23 @@ func publish(path string, data []byte) error {
 	return os.Link(f.Name(), path)
 }
 
-func (i installation) install(ctx context.Context) error {
+func (i installation) prepareIngress(socket string) error {
 	if i.owner {
 		uid := uint32(os.Geteuid())
-		data, err := json.Marshal(map[string]any{"services": []ingress.Route{{Service: inventoryRoute, Target: i.file("inventory.sock"), ExpectedTargetUID: &uid}}})
+		data, err := json.Marshal(map[string]any{"services": []ingress.Route{{Service: inventoryRoute, Target: socket, ExpectedTargetUID: &uid}}})
 		if err != nil {
 			return err
 		}
 		if err = publish(i.file("ingress.json"), data); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (i installation) install(ctx context.Context) error {
+	if err := i.prepareIngress(i.file("inventory.sock")); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(i.unitDir, 0700); err != nil {
 		return err

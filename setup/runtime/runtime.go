@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package runtime prepares and checks the ndx-setup systemd user services.
-// Only an explicit install action may publish files and enable units.
+// Package runtime prepares and checks the ndx-setup local background services.
+// OpenBSD hands privileged service registration to a local administrator.
 package runtime
 
 import (
@@ -24,6 +24,8 @@ import (
 // Report is safe to show in the browser. Reachable means an inventory
 // request just succeeded, never merely that an enrolment or service exists.
 type Report struct {
+	Manager   string   `json:"manager"`
+	Staged    bool     `json:"staged"`
 	Supported bool     `json:"supported"`
 	Installed bool     `json:"installed"`
 	Running   bool     `json:"running"`
@@ -42,7 +44,10 @@ func Preview(dir, role string) Report {
 }
 
 func (i installation) preview() Report {
-	r := Report{Supported: true, Installed: i.installed(), Steps: []string{
+	if i.rcUser != "" {
+		return i.rcPreview()
+	}
+	r := Report{Manager: "systemd", Supported: true, Installed: i.installed(), Steps: []string{
 		"Keep trusted copies of ndx-netd and ndx-setup together in " + filepath.Dir(i.setup) + ".",
 		"Enable " + i.primary() + " and " + i.watcher() + " in your systemd user session. Renewal restarts the broker and interrupts active connections.",
 	}}
@@ -80,6 +85,9 @@ func Do(ctx context.Context, action, dir, role, peerID string) (Report, error) {
 }
 
 func (i installation) apply(ctx context.Context, action, peerID string, r *Report) error {
+	if i.rcUser != "" {
+		return i.rcApply(ctx, action, peerID, r)
+	}
 	// A revoked device no longer has a usable endpoint or credentials.
 	// Shutdown must still work when checking or restarting would fail.
 	if action == "stop" {
@@ -117,9 +125,13 @@ func (i installation) apply(ctx context.Context, action, peerID string, r *Repor
 	if i.owner && i.run(ctx, "is-active", "--quiet", i.helper()) != nil {
 		return errors.New("inventory service is not active, check support for systemd user namespaces")
 	}
+	return i.checkBroker(ctx, action, peerID, dev, generation, r)
+}
+
+func (i installation) checkBroker(ctx context.Context, action, peerID, dev string, generation uint64, r *Report) error {
 	client := broker.NewClient(i.file("broker.sock"))
 	defer client.Close()
-	if err = health(ctx, client, dev, generation); err != nil {
+	if err := health(ctx, client, dev, generation); err != nil {
 		return err
 	}
 	r.Running = true
@@ -158,7 +170,7 @@ func (i installation) probe(ctx context.Context, client *broker.Client, peerID s
 		return errors.New("expected a policy denial in the reverse direction. Check the grant and broker status")
 	}
 	if err != nil || resp.Status != 200 || string(resp.Body) != inventoryBody {
-		return errors.New("could not verify inventory. Check the provider services, LAN connectivity, UDP ports 51820 and 51821, and both bundle generations")
+		return errors.New("could not verify inventory. Check the provider services, LAN connectivity, UDP ports 51820 and 51821, and both bundle generations. If one broker restarted, restart its peer before testing again")
 	}
 	r.Reachable = true
 	r.Message = "The provider returned the example inventory through the encrypted network."
